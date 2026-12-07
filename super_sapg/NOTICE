@@ -1,0 +1,7 @@
+Super SAPG adapts the Anchored-Wide WM-SAPG implementation from mjlab_hand
+(commits 5b02aca and ce77788) to IsaacGym and changes the policy, replay,
+task, simulator, and runner code. The mjlab_hand code is Copyright 2026
+Ruoyi Qiao and is available under Apache License 2.0 (see LICENSE).
+
+The upstream SuperMimic reference components are Copyright 2026 ETH Zurich,
+Chong Zhang (see LICENSE.SuperMimic).

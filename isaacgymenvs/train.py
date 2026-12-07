@@ -246,10 +246,11 @@ if __name__ == "__main__":
         
         vec_env = None
         while True:
-            cfg_n_env = launch_rlg_hydra(cfg, vec_env)
-            if not isinstance(cfg_n_env, tuple):
+            result = launch_rlg_hydra(cfg, vec_env)
+            # Only a restart returns a tuple that starts with a DictConfig.
+            if not isinstance(result, tuple) or not isinstance(result[0], DictConfig):
                 break
-            cfg, vec_env = cfg_n_env
+            cfg, vec_env = result
             vec_env.change_on_restart(omegaconf_to_dict(cfg.task))
     
     launch()

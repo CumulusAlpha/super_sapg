@@ -1,0 +1,35 @@
+defaults:
+  - task: AllegroKuka
+  - algo: wide_noisy_obs
+  - override hydra/job_logging: disabled
+  - _self_
+
+num_envs: 2048
+seed: 42
+physics_engine: physx
+pipeline: gpu
+num_subscenes: 4
+sim_device: cuda:0
+rl_device: cuda:0
+graphics_device_id: 0
+headless: true
+checkpoint: ""
+run_name: ""
+log_dir: runs/super_sapg
+
+eval:
+  num_envs: 64  # Evaluation launches its own environments; do not reuse the training count.
+  episodes: 256
+  max_steps: null  # Use the native player limit unless explicitly overridden.
+  ema: true
+  obs_noise: false
+  print_stats: false
+  save_obs: false
+
+hydra:
+  searchpath: [pkg://isaacgymenvs.cfg]
+  run:
+    dir: .
+  output_subdir: null
+  job:
+    chdir: false
