@@ -9,7 +9,7 @@ import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from ..tasks.mdp import OBS_DIM, PRIV_DIM, REWARD_SCALE
+from ..tasks.mdp import OBS_DIM, REWARD_SCALE
 from ..tasks.sim import SimReader
 from ..tasks.state import ACTION_DIM, apply_action, difference, dynamics_state, flatten_memory, unflatten_memory
 from .acceleration import CudaUpdateGraph, PhaseTimings
@@ -44,7 +44,7 @@ class WorldModelRunner:
         self.groups = SapgGroups(cfg, self.device)
         self.buffer = ReplayBuffer(cfg.buffer_steps, cfg.num_envs, self.device, cfg.holdout_fraction)
         self.actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg).to(self.device)
-        self.critic = Critic(OBS_DIM + PRIV_DIM, cfg.amp).to(self.device)
+        self.critic = Critic(OBS_DIM, cfg.amp).to(self.device)
         self.wm = WorldModel(cfg.wm_hidden, cfg.amp).to(self.device)
         self.fail_head = FailureHead().to(self.device)
         self.policy_ema = PolicyEMA(self.actor, cfg.pi_ema)
@@ -219,16 +219,14 @@ class WorldModelRunner:
             p_fail = logits.sigmoid().clamp(max=self.cfg.failure_clip)
             terminated = 1 - (1 - terminated) * (1 - p_fail)
         obs = self.mdp.observation(x1, before, info, reward)
-        priv = self.mdp.privileged(x1, after, info)
-        return x1, {**after, "target": target}, obs, priv, reward, 1 - terminated, truncated
+        return x1, {**after, "target": target}, obs, reward, 1 - terminated, truncated
 
     def policy_update(self, timings=None):
         cfg = self.cfg
         # Start sampling uses data-dependent indexing outside the captured update.
         starts = self.groups.imagination_starts(self.buffer)
-        x, memory = starts["x"], unflatten_memory(starts["memory"])
-        priv = self.mdp.privileged(x, memory, self.mdp.geometry(x, memory))
-        initial_features = torch.cat((starts["obs"], priv), -1)
+        x = starts["x"]
+        initial_features = starts["obs"]
         positions, rotations = self.reader.sample_goals(cfg.horizon, cfg.pi_batch)
         failure_enabled = cfg.failure_head and self.iteration >= cfg.failure_warmup_iters
         update = partial(self.actor_update, failure_enabled=failure_enabled)
@@ -263,10 +261,10 @@ class WorldModelRunner:
                     x = torch.where(live, x, starts["x"])
                     obs = torch.where(live, obs, starts["obs"])
                     memory = unflatten_memory(torch.where(live, flatten_memory(memory), starts["memory"]))
-                x, memory, obs, priv, reward, cont, trunc, bounds = self._rollout_step(
+                x, memory, obs, reward, cont, trunc, bounds = self._rollout_step(
                     x, memory, obs, positions[t], rotations[t], failure_enabled,
                 )
-                inputs.append(torch.where(active[:, None], torch.cat((obs, priv), -1), 0.0))
+                inputs.append(torch.where(active[:, None], obs, 0.0))
                 contributes = active & (survival != 0)
                 objective = objective + cfg.gamma ** t * survival * torch.where(contributes, reward, 0.0)
                 survival = survival * torch.where(contributes, cont, 1.0)
@@ -305,14 +303,17 @@ class WorldModelRunner:
             rewards = torch.where(active, rewards, 0.0)
             continues = torch.where(active, continues, 0.0)
             targets = lambda_returns(self.critic(inputs), rewards, continues, truncated, c.gamma, c.lam).flatten()
-            targets = torch.where(active.flatten(), targets, 0.0)
+            valid = active.flatten()
+            targets = torch.where(valid, targets, 0.0)
+            self.critic.value_norm.update(targets[:, None], valid)
+            norm_targets = self.critic.value_norm(targets[:, None]).squeeze(-1)
         features = torch.where(active[..., None], inputs[:-1], 0.0).flatten(0, 1)
-        valid = active.flatten()
         for _ in range(c.critic_epochs):
             indices = torch.randperm(len(features), device=self.device).chunk(c.critic_minibatches)
             for ids in indices:
                 mask = valid[ids]
-                residual = torch.where(mask, self.critic(features[ids]) - targets[ids], 0.0)
+                pred = self.critic.value_norm(self.critic(features[ids])[:, None]).squeeze(-1)
+                residual = torch.where(mask, pred - norm_targets[ids], 0.0)
                 loss = residual.square().sum() / mask.sum().clamp_min(1)
                 self.optimize("critic", loss)
         return {"critic_loss": loss.detach()}

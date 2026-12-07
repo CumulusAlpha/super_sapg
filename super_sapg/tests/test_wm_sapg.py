@@ -19,7 +19,7 @@ from super_sapg.algorithm.config import SuperSapgCfg
 from super_sapg.algorithm.networks import AnchoredSapgActor, Critic
 from super_sapg.algorithm.runner import WorldModelRunner, lambda_returns
 from super_sapg.algorithm.sapg import SapgGroups
-from super_sapg.tasks.mdp import AllegroKukaMDP, KEYPOINTS_GOAL, KEYPOINTS_PALM, OBJECT_QUAT, OBS_DIM, PRIV_DIM
+from super_sapg.tasks.mdp import AllegroKukaMDP, KEYPOINTS_GOAL, KEYPOINTS_PALM, OBJECT_QUAT, OBS_DIM
 from super_sapg.tasks.state import ACTION_DIM, MEMORY_DIMS, STATE_DIM, flatten_memory
 
 
@@ -184,7 +184,7 @@ class SuperSapgTest(unittest.TestCase):
     def test_imagination_keeps_critic_clean_and_checkpoint_matches_gradients(self):
         runner = object.__new__(WorldModelRunner)
         runner.cfg, runner.mdp, runner.actor = self.cfg, self.mdp, self.actor
-        runner.critic = Critic(OBS_DIM + PRIV_DIM, False)
+        runner.critic = Critic(OBS_DIM, False)
         clean = clean_obs(16)
         critic_obs, actor_obs, applied = [], [], []
         self.actor.norm.register_forward_pre_hook(lambda module, args: actor_obs.append(args[0].detach().clone()))
@@ -193,9 +193,8 @@ class SuperSapgTest(unittest.TestCase):
         def transition(x, memory, action, goal_pos, goal_quat, failure_enabled):
             applied.append(action.detach().clone())
             next_obs = torch.cat((action, clean[:, ACTION_DIM:]), -1)
-            priv = torch.zeros(16, PRIV_DIM)
             done = torch.zeros(16, dtype=torch.bool)
-            return x, memory, next_obs, priv, action.sum(-1), (~done).float(), done
+            return x, memory, next_obs, action.sum(-1), (~done).float(), done
 
         runner.imagination_transition = transition
 
@@ -209,8 +208,8 @@ class SuperSapgTest(unittest.TestCase):
                     step = checkpoint(runner.imagination_step, *args, use_reentrant=False, preserve_rng_state=True)
                 else:
                     step = runner.imagination_step(*args)
-                _, _, obs, priv, reward, _, _, bounds = step
-                objective = objective + reward.mean() + runner.critic(torch.cat((obs, priv), -1)).mean() + bounds.mean()
+                _, _, obs, reward, _, _, bounds = step
+                objective = objective + reward.mean() + runner.critic(obs).mean() + bounds.mean()
             return torch.autograd.grad(objective, tuple(self.actor.parameters()))
 
         eager = imagine(False)
@@ -242,14 +241,14 @@ class SuperSapgTest(unittest.TestCase):
         runner.actor = SimpleNamespace(action_mean=lambda obs: gain * obs[:, :1])
 
         def transition(x, memory, action, goal_pos, goal_quat, failure_enabled):
-            return x, memory, action, x, action.squeeze(-1), x, x
+            return x, memory, action, action.squeeze(-1), x, x
 
         runner.imagination_transition = transition
         step = torch.compile(runner.checkpoint_imagination_step, fullgraph=True, dynamic=False)
         obs = clean_obs(16).cuda()
 
         def action_and_gradient(obs):
-            action = step(obs, {}, obs, None, None, False)[4]
+            action = step(obs, {}, obs, None, None, False)[3]
             return action.detach(), torch.autograd.grad(action.sum(), gain)[0]
 
         update = CudaUpdateGraph(action_and_gradient, obs.device)
@@ -328,8 +327,7 @@ class SuperSapgTest(unittest.TestCase):
         runner.buffer = None
         runner.groups = SimpleNamespace(imagination_starts=lambda buffer: starts)
         runner.reader = SimpleNamespace(sample_goals=lambda *shape: (torch.arange(3), torch.zeros(3)))
-        runner.mdp = SimpleNamespace(geometry=lambda x, memory: None,
-                                     privileged=lambda x, memory, info: torch.zeros(2, PRIV_DIM))
+        runner.mdp = SimpleNamespace(geometry=lambda x, memory: None)
 
         critic_calls = []
 
@@ -362,7 +360,7 @@ class SuperSapgTest(unittest.TestCase):
                 cont[1] = 0.0 if i == 0 else nan
             bounds = torch.where(ongoing, 0.0, nan)
             truncated = torch.tensor([i == 0, False])
-            return next_x, memory, next_obs, torch.zeros(2, PRIV_DIM), reward, cont, truncated, bounds
+            return next_x, memory, next_obs, reward, cont, truncated, bounds
 
         runner._rollout_step = rollout
         runner.optimize = lambda name, loss: torch.autograd.grad(loss, gain)[0]
@@ -386,7 +384,7 @@ class SuperSapgTest(unittest.TestCase):
     def test_critic_ignores_nonfinite_rows_after_truncation(self):
         runner = object.__new__(WorldModelRunner)
         runner.cfg, runner.device = self.cfg, torch.device("cpu")
-        runner.critic = Critic(OBS_DIM + PRIV_DIM, False)
+        runner.critic = Critic(OBS_DIM, False)
         forward = runner.critic.forward
 
         def critic_with_nonfinite_padding(inputs):
@@ -399,7 +397,7 @@ class SuperSapgTest(unittest.TestCase):
             gradients.extend(torch.autograd.grad(loss, tuple(runner.critic.parameters())))
 
         runner.optimize = optimize
-        inputs = torch.randn(3, 2, OBS_DIM + PRIV_DIM)
+        inputs = torch.randn(3, 2, OBS_DIM)
         inputs[2, 0] = float("nan")
         rewards = torch.tensor([[1.0, 2.0], [float("nan"), 3.0]])
         continues = torch.tensor([[1.0, 1.0], [float("nan"), 1.0]])
@@ -408,6 +406,8 @@ class SuperSapgTest(unittest.TestCase):
         stats = runner.critic_update(inputs, rewards, continues, truncated, active)
         self.assertTrue(torch.isfinite(stats["critic_loss"]))
         self.assertTrue(all(torch.isfinite(grad).all() for grad in gradients))
+        self.assertEqual(runner.critic.value_norm.count.item(), 3.0)
+        self.assertTrue(torch.isfinite(runner.critic.value_norm.mean).all())
 
     def test_live_ema_checkpoint_roundtrip(self):
         cfg = self.cfg

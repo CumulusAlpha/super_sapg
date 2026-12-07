@@ -69,15 +69,17 @@ class AnchoredSapgActor(nn.Module):
 
 
 class Critic(nn.Module):
-    """Value function for the leader on clean observations and privileged state."""
+    """Value function for the leader on clean observations with value normalization."""
 
     def __init__(self, dim, amp):
         super().__init__()
         self.amp = amp
         self.norm = RunningNorm(dim)
+        self.value_norm = RunningNorm(1)
         self.net = mlp(dim, [512, 512, 256, 128], 1)
 
     def forward(self, features):
         features = self.norm(features)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and features.is_cuda):
-            return self.net(features).float().squeeze(-1)
+            raw = self.net(features).float().squeeze(-1)
+        return raw * self.value_norm.std().squeeze(-1) + self.value_norm.mean.squeeze(-1)
