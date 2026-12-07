@@ -4,7 +4,7 @@ defaults:
   - override hydra/job_logging: disabled
   - _self_
 
-num_envs: 2048
+num_envs: 4096
 seed: 42
 physics_engine: physx
 pipeline: gpu
@@ -27,7 +27,7 @@ eval:
   save_obs: false
 
 play:
-  num_envs: 4
+  num_envs: 1
   host: "0.0.0.0"
   port: 8080
   frame_rate: 60.0

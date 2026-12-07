@@ -1,12 +1,12 @@
 # Training and Data Collection
-max_iterations: 15000
+max_iterations: 90000
 buffer_steps: 1000
-utd: 0.8
+utd: 1.25
 
 # World Model
 wm_window: 8
 wm_batches: 10
-wm_batch: 1024
+wm_batch: 2048
 wm_hidden: [2048, 2048, 2048]
 wm_failure_frac: 0.25
 wm_failure_horizon: 16
@@ -14,7 +14,7 @@ holdout_fraction: 0.1
 
 # Imagined Trajectories and Actor
 horizon: 16
-pi_batch: 1024
+pi_batch: 2048
 pi_ema: 0.995
 
 # Critic and Return Estimation
