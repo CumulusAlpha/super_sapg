@@ -26,6 +26,21 @@ eval:
   print_stats: false
   save_obs: false
 
+play:
+  num_envs: 4
+  host: "0.0.0.0"
+  port: 8080
+  frame_rate: 60.0
+  ema: true
+  obs_noise: false
+  actor_only: false
+  wm_horizon: 8
+  wm_opacity: 0.4
+  goal_opacity: 0.45
+  start_paused: false
+  max_steps: null
+  debug_vis: true
+
 hydra:
   searchpath: [pkg://isaacgymenvs.cfg]
   run:
