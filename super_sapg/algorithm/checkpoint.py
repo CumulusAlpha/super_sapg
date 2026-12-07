@@ -12,7 +12,7 @@ from ..tasks.state import ACTION_DIM
 from .config import SuperSapgCfg
 from .networks import AnchoredSapgActor
 
-CHECKPOINT_VERSION = 1
+CHECKPOINT_VERSION = 2
 
 
 def read_checkpoint(path):
@@ -25,10 +25,15 @@ def read_checkpoint(path):
 def load_actor(path, device, ema=True):
     state = read_checkpoint(path)
     cfg = SuperSapgCfg(**state["cfg"])
+    weights = state["ema"]["actor"] if ema else state["modules"]["actor"]
+    return restore_actor(cfg, weights, device)
+
+
+def restore_actor(cfg, weights, device):
     # Fork CPU RNG because initialization is immediately replaced by checkpoint weights.
     with torch.random.fork_rng(devices=[]):
         actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg)
-    actor.load_state_dict(state["ema"]["actor"] if ema else state["modules"]["actor"])
+    actor.load_state_dict(weights)
     return actor.to(device).requires_grad_(False).eval()
 
 
@@ -45,6 +50,7 @@ def save_training(runner, path, *, include_replay=False):
         "completed_episodes": runner.completed_episodes,
         "group_totals": runner.group_totals, "group_sample_steps": runner.group_sample_steps,
         "env": runner.env.get_env_state(), "obs": runner.obs, "done": runner.done,
+        "actor_state": runner.actor_state,
         "env_obs": runner.env.obs_buf, "env_control_steps": runner.env.control_steps,
         "rng": {
             "python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
@@ -59,7 +65,7 @@ def save_training(runner, path, *, include_replay=False):
 
 def restore_training(runner, path):
     state = read_checkpoint(path)
-    matching = ("num_envs", "seed", "failure_head", "holdout_fraction")
+    matching = ("num_envs", "seed", "failure_head", "holdout_fraction", "actor_rnn_units", "actor_mlp_hidden")
     if "replay" in state:
         matching += ("buffer_steps",)
     for name in matching:
@@ -88,6 +94,7 @@ def restore_training(runner, path):
     runner.env.control_steps = state["env_control_steps"]
     runner.obs = state["obs"].to(runner.device)
     runner.done = state["done"].to(runner.device)
+    runner.actor_state = tuple(part.to(runner.device) for part in state["actor_state"])
     runner.episode_return.copy_(state["episode_return"])
     runner.episode_length.copy_(state["episode_length"])
     for name in ("completed_episodes", "group_totals"):

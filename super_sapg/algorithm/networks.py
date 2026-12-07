@@ -7,6 +7,11 @@ from ..tasks.state import ACTION_DIM, DELTA_DIM, DYNAMICS_DIM, NUM_JOINTS, STATE
 from .common import EmpiricalNorm, RunningNorm, mlp
 
 
+def reset_actor_state(state, done):
+    h, c = state
+    return h.masked_fill(done[:, None], 0), c.masked_fill(done[:, None], 0)
+
+
 class WorldModel(nn.Module):
     def __init__(self, hidden, amp):
         super().__init__()
@@ -48,7 +53,9 @@ class AnchoredSapgActor(nn.Module):
         super().__init__()
         self.norm = EmpiricalNorm(obs_dim)
         dim = cfg.sapg_group_embedding_dim
-        self.net = mlp(obs_dim + dim, [512, 256, 128], action_dim)
+        self.rnn = nn.LSTMCell(obs_dim + dim, cfg.actor_rnn_units)
+        self.rnn_norm = nn.LayerNorm(cfg.actor_rnn_units)
+        self.net = mlp(cfg.actor_rnn_units, cfg.actor_mlp_hidden, action_dim, act=nn.ELU)
         nn.init.orthogonal_(self.net[-1].weight, gain=0.01)
         nn.init.zeros_(self.net[-1].bias)
         self.leader = nn.Parameter(torch.randn(dim))
@@ -60,12 +67,22 @@ class AnchoredSapgActor(nn.Module):
     def group_embeddings(self):
         return torch.cat((self.leader.detach() + self.follower_offsets, self.leader[None]), dim=0)
 
-    def action_mean(self, obs, groups=None):
-        embedding = self.leader.expand(*obs.shape[:-1], -1) if groups is None else self.group_embeddings()[groups]
-        return self.net(torch.cat((self.norm(obs), embedding), -1))
+    def init_state(self, batch_size, device=None, dtype=None):
+        """Return zero hidden and cell states, each shaped (batch_size, hidden_size)."""
+        shape = (batch_size, self.rnn.hidden_size)
+        return (self.leader.new_zeros(shape, device=device, dtype=dtype),
+                self.leader.new_zeros(shape, device=device, dtype=dtype))
 
-    def forward(self, obs):
-        return self.action_mean(obs).tanh()
+    def action_mean(self, obs, groups=None, state=None):
+        embedding = self.leader.expand(obs.shape[0], -1) if groups is None else self.group_embeddings()[groups]
+        if state is None:
+            state = self.init_state(obs.shape[0], obs.device, obs.dtype)
+        h, c = self.rnn(torch.cat((self.norm(obs), embedding), -1), state)
+        return self.net(self.rnn_norm(h)), (h, c)
+
+    def forward(self, obs, state=None):
+        mean, state = self.action_mean(obs, state=state)
+        return mean.tanh(), state
 
 
 class Critic(nn.Module):

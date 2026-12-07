@@ -7,6 +7,7 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
+from ..algorithm.networks import reset_actor_state
 from ..tasks.mdp import REWARD_SCALE
 from ..tasks.rotations import mat_to_quat
 from ..tasks.sim import SimReader
@@ -53,8 +54,12 @@ class Playback:
         tracker = None if policy.wm is None else WorldModelTracker(reader, policy.wm, self.horizon)
         # Keep the current model usable if reading or constructing the new one fails.
         self.policy, self.reader, self.tracker = policy, reader, tracker
-        self.actor = preferred if preferred in policy.actors else next(iter(policy.actors))
+        self.select_actor(preferred if preferred in policy.actors else next(iter(policy.actors)))
         self.checkpoint = checkpoint
+
+    def select_actor(self, name: str) -> None:
+        self.actor_state = self.policy.actors[name].init_state(self.env.num_envs, self.device, self.obs.dtype)
+        self.actor = name
 
     @staticmethod
     def _finite(label: str, *tensors: torch.Tensor) -> None:
@@ -65,8 +70,8 @@ class Playback:
     def step(self, selected: int) -> Tuple[Dict[str, float], Dict[str, float]]:
         env = self.env
         obs = self.reader.mdp.noisy_observation(self.obs) if self.obs_noise else self.obs
-        action = self.policy.actors[self.actor](obs)
-        self._finite("observation or actor action", obs, action)
+        action, next_state = self.policy.actors[self.actor](obs, self.actor_state)
+        self._finite("observation or actor output", obs, action, *next_state)
         if self.tracker is not None:
             self.tracker.before_step()
         memory = self.reader.memory() if self.policy.failure is not None else None
@@ -75,6 +80,7 @@ class Playback:
         self.obs = self.reader.canonical_obs(obs["obs"].to(self.device))
         prev_done = self.prev_done
         self.prev_done = done.to(self.device, dtype=torch.bool, copy=True)
+        self.actor_state = reset_actor_state(next_state, prev_done | self.prev_done)
         reward = env.rew_buf.to(self.device) * REWARD_SCALE
         self.episode_return.masked_fill_(prev_done, 0)
         self.episode_return.add_(reward)
@@ -124,18 +130,20 @@ class Playback:
         env = self.env
         ids = (torch.arange(env.num_envs, device=env.device) if selected is None else
                torch.tensor([selected], device=env.device))
+        model_ids = ids.to(self.device)
         if goal_only:
             env.reset_target_pose(ids)
         else:
             env.reset_idx(ids)
-            self.episode_return[ids.to(self.device)] = 0
-            self.prev_done[ids.to(self.device)] = False
+            self.episode_return[model_ids] = 0
+            self.prev_done[model_ids] = False
+            for state in self.actor_state:
+                state[model_ids] = 0
         env.set_actor_root_state_tensor_indexed()
 
         # Gym doesn't refresh rigid-body link poses after a teleport until it
         # simulates again. Build the changed rows from the native tensors + FK
         # so reset and goal resampling work while paused, without a hidden step.
-        model_ids = ids.to(self.device)
         state = self.reader.state()[model_ids]
         memory = {key: value[model_ids] for key, value in self.reader.memory().items()}
         info = self.reader.mdp.geometry(state, memory)

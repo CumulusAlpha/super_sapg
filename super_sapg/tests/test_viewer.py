@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -12,13 +16,18 @@ prepare_isaacgym()
 
 import numpy as np
 import torch
+from hydra import compose, initialize_config_module
 
-from super_sapg.algorithm.networks import WorldModel
+from super_sapg.algorithm.checkpoint import CHECKPOINT_VERSION
+from super_sapg.algorithm.config import SuperSapgCfg
+from super_sapg.algorithm.networks import AnchoredSapgActor, WorldModel
 from super_sapg.tasks.kinematics import AllegroKukaFK, URDF
+from super_sapg.tasks.mdp import OBS_DIM
 from super_sapg.tasks.rotations import mat_to_quat
 from super_sapg.tasks.state import ACTION_DIM, STATE_DIM, pack
 from super_sapg.viewer.geometry import RobotGeometry, render_quaternions, resolve_mesh, xyzw_to_wxyz
-from super_sapg.viewer.policy import WorldModelTracker
+from super_sapg.viewer.playback import REWARDS, Playback
+from super_sapg.viewer.policy import EMA, LIVE, WorldModelTracker
 
 DEFAULT_DOFS = (
     "iiwa7_joint_1", "iiwa7_joint_2", "iiwa7_joint_3", "iiwa7_joint_4",
@@ -107,58 +116,85 @@ class ViewerGeometryAndTrackerTest(unittest.TestCase):
 
 
 class ViewerPlaybackSmokeTest(unittest.TestCase):
-    def test_viewer_smoke_with_checkpoint(self) -> None:
-        ckpt = Path("runs/super_sapg/2026-12-07_16-30-25-199726/model_7000.pt")
-        if not ckpt.is_file():
-            self.skipTest(f"Checkpoint not found: {ckpt}")
-
-        from copy import deepcopy
-        from hydra import compose, initialize_config_module
-        import isaacgymenvs
-        from isaacgymenvs.utils.utils import set_seed
-        from super_sapg.algorithm.config import SuperSapgCfg
-        from super_sapg.viewer import SapgViserViewer
-
-        with initialize_config_module(config_module="super_sapg.cfg", version_base="1.1"):
-            cfg = compose(
-                config_name="config",
-                overrides=[
-                    f"checkpoint={ckpt}",
-                    "play.num_envs=2",
-                    "play.port=18081",
-                    "play.max_steps=10",
-                ],
-            )
-        algo = SuperSapgCfg.from_hydra_cfg(cfg)
-        set_seed(algo.seed)
-        play_cfg = deepcopy(cfg)
-        play_cfg.num_envs = 2
-        play_cfg.task.env.numEnvs = 2
-        env = isaacgymenvs.make(
-            seed=algo.seed,
-            task=cfg.task.name,
-            num_envs=2,
-            sim_device=cfg.sim_device,
-            rl_device=cfg.rl_device,
-            graphics_device_id=cfg.graphics_device_id,
-            headless=True,
-            force_render=False,
-            cfg=play_cfg,
+    def test_recurrent_state_tracks_done_reset_and_actor_selection(self):
+        cfg = SimpleNamespace(sapg_group_embedding_dim=3, sapg_num_groups=4,
+                              sapg_follower_emb_scale=2.0, sapg_follower_emb_scale_low=0.3,
+                              actor_rnn_units=8, actor_mlp_hidden=(8,))
+        actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg)
+        playback = object.__new__(Playback)
+        playback.device = torch.device("cpu")
+        playback.obs = torch.zeros(2, OBS_DIM)
+        playback.prev_done = torch.zeros(2, dtype=torch.bool)
+        playback.episode_return = torch.zeros(2)
+        playback.steps = 0
+        playback.obs_noise = False
+        playback.tracker = None
+        playback.policy = SimpleNamespace(actors={EMA: actor, LIVE: actor}, failure=None)
+        playback.metric_tensors = lambda selected: {}
+        ends = iter((torch.tensor([True, False]), torch.zeros(2, dtype=torch.bool)))
+        rewards = torch.zeros(2)
+        playback.env = SimpleNamespace(
+            device="cpu", num_envs=2,
+            step=lambda action: ({"obs": playback.obs}, rewards, next(ends),
+                                 {"episode_cumulative": dict.fromkeys(REWARDS[1:], rewards)}),
+            cur_targets=torch.zeros(2, ACTION_DIM), goal_states=torch.zeros(2, 7), rew_buf=rewards,
+            keypoints_max_dist=torch.zeros(2), closest_keypoint_max_dist=torch.zeros(2),
+            reset_idx=lambda ids: None, reset_target_pose=lambda ids: None,
+            set_actor_root_state_tensor_indexed=lambda: None,
         )
-        viewer = SapgViserViewer(env, ckpt, cfg.play)
-        try:
-            # Exercise pause, single step, env switch, and reset.
-            viewer.pause()
-            viewer._single_step()
-            self.assertEqual(viewer.playback.steps, 1)
-            viewer._select_env(1)
-            self.assertEqual(viewer.view.selected, 1)
-            viewer._reset_env(1, False)
-            viewer.resume()
-            viewer.run(max_steps=5, catch_signals=False)
-            self.assertGreaterEqual(viewer.playback.steps, 5)
-        finally:
-            pass
+        playback.reader = SimpleNamespace(
+            state=lambda: torch.zeros(2, STATE_DIM), memory=lambda: {},
+            canonical_obs=lambda obs: obs,
+            mdp=SimpleNamespace(
+                geometry=lambda state, memory: {"kp_dist": state[:, :1], "tip_dist": state[:, :4]},
+                observation=lambda state, *args: state.new_zeros((len(state), OBS_DIM)),
+            ),
+        )
+        playback.select_actor(EMA)
+        with torch.no_grad():
+            _, expected = actor(playback.obs)
+            playback.step(0)
+            for part, ref in zip(playback.actor_state, expected):
+                self.assertEqual(part[0].count_nonzero().item(), 0)
+                torch.testing.assert_close(part[1], ref[1])
+
+            _, expected = actor(playback.obs, playback.actor_state)
+            playback.step(0)
+            for part, ref in zip(playback.actor_state, expected):
+                self.assertEqual(part[0].count_nonzero().item(), 0)
+                torch.testing.assert_close(part[1], ref[1])
+
+            playback.reset(1, goal_only=True)
+            for part, ref in zip(playback.actor_state, expected):
+                torch.testing.assert_close(part[1], ref[1])
+            playback.reset(1)
+            self.assertTrue(all(not part.count_nonzero().item() for part in playback.actor_state))
+
+            _, playback.actor_state = actor(playback.obs)
+            playback.select_actor(LIVE)
+            self.assertTrue(all(not part.count_nonzero().item() for part in playback.actor_state))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires GPU PhysX")
+    def test_viewer_smoke_with_checkpoint(self) -> None:
+        with initialize_config_module(config_module="super_sapg.cfg", version_base="1.1"):
+            raw = compose(config_name="config", overrides=[
+                "algo.actor_rnn_units=16", "algo.actor_mlp_hidden=[16]", "algo.wm_hidden=[16]",
+            ])
+        cfg = SuperSapgCfg.from_hydra_cfg(raw)
+        actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg)
+        wm = WorldModel(cfg.wm_hidden, amp=False)
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "model.pt"
+            torch.save({"version": CHECKPOINT_VERSION, "cfg": asdict(cfg),
+                        "modules": {"actor": actor.state_dict(), "wm": wm.state_dict()}}, checkpoint)
+            # IsaacGym keeps a singleton simulation per process.
+            result = subprocess.run(
+                [sys.executable, "-m", "super_sapg.scripts.play", f"checkpoint={checkpoint}",
+                 "play.num_envs=2", "play.host=127.0.0.1", "play.port=0", "play.max_steps=5",
+                 "task.env.episodeLength=4"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout)
 
 
 if __name__ == "__main__":

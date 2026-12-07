@@ -24,10 +24,13 @@ class SuperSapgCfg:
     holdout_fraction: float
     horizon: int
     pi_batch: int
+    actor_rnn_units: int
+    actor_mlp_hidden: Tuple[int, ...]
     critic_epochs: int
     critic_minibatches: int
     gamma: float
     lam: float
+    v_max: float
     lr: float
     lr_decay_iters: int
     lr_final_ratio: float
@@ -69,8 +72,6 @@ class SuperSapgCfg:
                 value = float(value)
             elif field.type == Tuple[int, ...]:
                 value = tuple(value)
-                if any(type(width) is not int or width <= 0 for width in value):
-                    raise ValueError("wm_hidden must contain positive integers")
             elif type(value) is not field.type:
                 raise ValueError(f"{field.name} must be a {field.type.__name__}")
             values[field.name] = value
@@ -83,14 +84,18 @@ class SuperSapgCfg:
                 raise ValueError(f"{field.name} must be finite and nonnegative")
             if field.type is int and field.name not in ("seed", "failure_warmup_iters") and value <= 0:
                 raise ValueError(f"{field.name} must be positive")
+            if field.type == Tuple[int, ...] and (not value or any(type(width) is not int or width <= 0 for width in value)):
+                raise ValueError(f"{field.name} must contain positive integers")
         if self.seed < 0 or self.failure_warmup_iters < 0:
             raise ValueError("seed and failure_warmup_iters must be nonnegative")
         if self.sapg_num_groups != 4 or self.num_envs < 4 or self.sapg_group_embedding_dim < 3:
             raise ValueError("SAPG requires four groups, at least four environments and three embedding dimensions")
         if self.pi_batch % 2 or self.horizon * self.pi_batch % self.critic_minibatches:
             raise ValueError("pi_batch must be even and the trajectory must divide into critic minibatches")
-        if not self.wm_hidden or self.buffer_steps < self.wm_window:
-            raise ValueError("The WM needs hidden layers and buffer_steps >= wm_window")
+        if self.buffer_steps < self.wm_window:
+            raise ValueError("buffer_steps must be >= wm_window")
+        if self.v_max == 0:
+            raise ValueError("v_max must be positive")
         for name in ("gamma", "lam", "wm_failure_frac", "failure_clip", "object_rotation_outlier_prob"):
             if getattr(self, name) > 1:
                 raise ValueError(f"{name} must be in [0, 1]")

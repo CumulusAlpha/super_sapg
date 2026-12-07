@@ -64,18 +64,20 @@ class AllegroKukaMDP:
         _, _, p, _, _, _ = unpack(x)
         height = 0.05 + p[:, 2:3] - memory["object_init_z"]
         goal_margin = memory["tolerance"] * self.keypoint_scale - kp
+        near_goal = (goal_margin >= 0).to(x.dtype)
         if soft:
-            near_goal = torch.sigmoid(goal_margin / 0.008)
             new_lift = torch.sigmoid((height - self.lift_threshold) / 0.01)
         else:
-            near_goal = (goal_margin >= 0).to(x.dtype)
             new_lift = (height > self.lift_threshold).to(x.dtype)
         lift_bonus = (1 - prior_lift) * new_lift
         lifted = prior_lift + lift_bonus
-        # Goal counters follow the native discrete command schedule. The reward retains
-        # a differentiable near-goal score independently of the hard command switch.
-        near_steps = memory["near_goal_steps"] + (goal_margin >= 0).to(x.dtype)
+        near_steps = memory["near_goal_steps"] + near_goal
         success = (near_steps >= self.success_steps).to(x.dtype)
+        if soft:
+            # Pay the full bonus once when the goal completes.
+            goal_reward = self.goal_bonus * success * (memory["near_goal_steps"] < self.success_steps)
+        else:
+            goal_reward = (self.goal_bonus / self.success_steps) * near_goal
         before_reward = {**memory, "best_tip": best_tip, "best_keypoint": best_kp, "progress": memory["progress"] + 1}
         after_reward = {
             **before_reward, "best_tip": torch.minimum(best_tip, tip), "best_keypoint": torch.minimum(best_kp, kp),
@@ -85,7 +87,8 @@ class AllegroKukaMDP:
         if self.max_successes > 0:
             after_reward["progress"] = before_reward["progress"] * (1 - success)
         info = {
-            **geometry, "height": height, "lift_bonus": lift_bonus, "lifted": lifted, "near_goal": near_goal,
+            **geometry, "height": height, "lift_bonus": lift_bonus, "lifted": lifted,
+            "near_goal": near_goal, "goal_reward": goal_reward,
             "tip_improvement": (best_tip - tip).clamp(0, 10), "kp_improvement": (best_kp - kp).clamp(0, 100),
         }
         return before_reward, after_reward, info
@@ -100,7 +103,7 @@ class AllegroKukaMDP:
             + self.keypoint_reward_scale * info["kp_improvement"] * info["lifted"]
             - self.arm_penalty * qd[:, :7].abs().sum(-1, keepdim=True)
             - self.finger_penalty * qd[:, 7:].abs().sum(-1, keepdim=True)
-            + (self.goal_bonus / self.success_steps) * info["near_goal"]
+            + info["goal_reward"]
         )
         return reward.squeeze(-1) * REWARD_SCALE
 

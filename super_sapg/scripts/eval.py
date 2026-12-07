@@ -51,6 +51,7 @@ def main(cfg: DictConfig):
     from rl_games.common.player import BasePlayer
 
     from ..algorithm.checkpoint import load_actor
+    from ..algorithm.networks import reset_actor_state
     from ..tasks.sim import SimReader
 
     algo = SuperSapgCfg.from_hydra_cfg(cfg)
@@ -78,14 +79,29 @@ def main(cfg: DictConfig):
 
         def restore(self, path):
             self.model = load_actor(path, self.device, ema=cfg.eval.ema)
+            self.actor_state = self.model.init_state(self.env.num_envs)
             self.loaded_checkpoint = path
+
+        def env_reset(self, env):
+            obs = super().env_reset(env)
+            self.actor_state = self.model.init_state(env.num_envs, obs.device, obs.dtype)
+            self.prev_done = env.reset_buf.to(device=obs.device, dtype=torch.bool, copy=True)
+            return obs
+
+        def env_step(self, env, actions):
+            obs, rewards, done, info = super().env_step(env, actions)
+            next_done = done.to(device=obs.device, dtype=torch.bool)
+            self.actor_state = reset_actor_state(self.actor_state, self.prev_done | next_done)
+            self.prev_done = next_done
+            return obs, rewards, done, info
 
         @torch.no_grad()
         def get_action(self, obs, is_deterministic=False):
             obs = SimReader.canonical_obs(obs)
             if reader is not None:
                 obs = reader.mdp.noisy_observation(obs)
-            return self.model(obs).to(self.env.device)
+            action, self.actor_state = self.model(obs, self.actor_state)
+            return action.to(self.env.device)
 
     player = SuperSapgPlayer({"config": {
         "env_name": "rlgpu", "env_info": get_env_info(env), "vec_env": PlaybackEnv(env), "device_name": algo.device,

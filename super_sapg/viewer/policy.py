@@ -8,13 +8,12 @@ from typing import Dict, Optional
 
 import torch
 
-from ..algorithm.checkpoint import read_checkpoint
+from ..algorithm.checkpoint import read_checkpoint, restore_actor
 from ..algorithm.config import SuperSapgCfg
 from ..algorithm.networks import AnchoredSapgActor, FailureHead, WorldModel
-from ..tasks.mdp import OBS_DIM
 from ..tasks.rotations import so3_log
 from ..tasks.sim import SimReader
-from ..tasks.state import ACTION_DIM, dynamics_state, unpack
+from ..tasks.state import dynamics_state, unpack
 
 EMA = "EMA Actor"
 LIVE = "Live Actor"
@@ -37,15 +36,15 @@ class PlaybackPolicy:
             model.load_state_dict(weights)
             return model.to(device).requires_grad_(False).eval()
 
+        actors = {}
+        ema = (state.get("ema") or {}).get("actor")
+        if ema is not None:
+            actors[EMA] = restore_actor(cfg, ema, device)
+        if "actor" in modules:
+            actors[LIVE] = restore_actor(cfg, modules["actor"], device)
+        if not actors:
+            raise ValueError(f"{path} contains no actor")
         with torch.random.fork_rng(devices=[]):
-            actors = {}
-            ema = (state.get("ema") or {}).get("actor")
-            if ema is not None:
-                actors[EMA] = restore(AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg), ema)
-            if "actor" in modules:
-                actors[LIVE] = restore(AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg), modules["actor"])
-            if not actors:
-                raise ValueError(f"{path} contains no actor")
             wm = None if actor_only or "wm" not in modules else restore(
                 WorldModel(cfg.wm_hidden, amp=False), modules["wm"])
             failure = None if actor_only or "failure" not in modules else restore(

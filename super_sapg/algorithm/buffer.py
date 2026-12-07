@@ -45,6 +45,9 @@ class ReplayBuffer:
                 replacement = candidates[torch.randint(len(candidates), (len(spots),), device=self.device)]
                 row[spots], env[spots] = replacement[:, 0], replacement[:, 1] * num_groups + group
         starts = {key: self.data[key][row, env] for key in ("x", "memory", "obs")}
+        for key in ("actor_h", "actor_c"):
+            if key in self.data:
+                starts[key] = self.data[key][row, env].float()
         starts["env"] = env
         return starts
 

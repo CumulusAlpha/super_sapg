@@ -445,8 +445,8 @@ class SapgViserViewer:
         self._sync_ui_state()
 
     def _set_actor(self, name: str) -> None:
-        if name in self.playback.policy.actors:
-            self.playback.actor = name
+        if name in self.playback.policy.actors and name != self.playback.actor:
+            self.playback.select_actor(name)
 
     def _set_show_wm(self, val: bool) -> None:
         self.view.show_wm = val

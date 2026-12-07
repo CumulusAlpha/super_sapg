@@ -16,7 +16,7 @@ from .acceleration import CudaUpdateGraph, PhaseTimings
 from .buffer import ReplayBuffer
 from .checkpoint import restore_training, save_training
 from .common import PolicyEMA, freeze_parameters
-from .networks import AnchoredSapgActor, Critic, FailureHead, WorldModel
+from .networks import AnchoredSapgActor, Critic, FailureHead, WorldModel, reset_actor_state
 from .sapg import SapgGroups
 
 
@@ -75,6 +75,7 @@ class WorldModelRunner:
         obs, _, done, _ = self.env.step(self.env.zero_actions().to(self.env.device))
         self.obs = self.reader.canonical_obs(obs["obs"].to(self.device))
         self.done = done.to(self.device).bool()
+        self.actor_state = self.actor.init_state(cfg.num_envs, self.device, self.obs.dtype)
         self._wm_forward = self.world_model_forward
         self._rollout_step = self.checkpoint_imagination_step
         if cfg.compile and self.device.type == "cuda":
@@ -102,7 +103,8 @@ class WorldModelRunner:
             x, memory = self.reader.state(), self.reader.memory()
             noisy_obs = self.mdp.noisy_observation(self.obs)
             self.actor.norm.update(noisy_obs[:self.buffer.train_end], ~self.done[:self.buffer.train_end])
-            raw_actions = self.groups.collect_raw_actions(self.actor, noisy_obs, stds)
+            actor_state = reset_actor_state(self.actor_state, self.done)
+            raw_actions, next_actor_state = self.groups.collect_raw_actions(self.actor, noisy_obs, stds, actor_state)
             obs, reward, done, _ = self.env.step(raw_actions.tanh().to(self.env.device))
             reward = reward.to(self.device) * REWARD_SCALE
             x1 = self.reader.state()
@@ -114,8 +116,12 @@ class WorldModelRunner:
             tensors = (x, x1, memory_flat, target, self.obs, next_obs, reward[:, None])
             finite = torch.stack([torch.isfinite(tensor).all(-1) for tensor in tensors]).all(0)
             valid = finite & ~self.done
+            actor_h, actor_c = (part.detach().to(torch.bfloat16) for part in actor_state)
             self.buffer.add(x=x, x1=x1, memory=memory_flat, target=target, obs=self.obs,
-                            done=done, terminated=terminated, valid=valid)
+                            done=done, terminated=terminated, valid=valid, actor_h=actor_h, actor_c=actor_c)
+            # PhysX resets at the start of this step for lanes with a pending done.
+            # The action on those lanes used the old episode's terminal observation.
+            self.actor_state = reset_actor_state(next_actor_state, ~valid | done)
             group_values = torch.stack(((raw_actions.abs() > 1).float().mean(-1),
                                         self.env.lifted_object.to(self.device, dtype=torch.float32)))
             self.group_totals.index_add_(1, self.groups.env_groups, group_values)
@@ -194,16 +200,16 @@ class WorldModelRunner:
             stats["failure_loss"] = loss.detach()
         return stats
 
-    def imagination_step(self, x, memory, obs, goal_pos, goal_quat, failure_enabled):
+    def imagination_step(self, x, memory, obs, actor_state, goal_pos, goal_quat, failure_enabled):
         actor_obs = self.mdp.noisy_observation(obs) if self.cfg.imagination_obs_noise else obs
-        mean = self.actor.action_mean(actor_obs)
+        mean, actor_state = self.actor.action_mean(actor_obs, state=actor_state)
         bounds = (mean.abs() - 1.1).clamp_min(0).square().sum(-1)
         step = self.imagination_transition(x, memory, mean.tanh(), goal_pos, goal_quat, failure_enabled)
-        return (*step, bounds)
+        return (*step, bounds, actor_state)
 
-    def checkpoint_imagination_step(self, x, memory, obs, goal_pos, goal_quat, failure_enabled):
+    def checkpoint_imagination_step(self, x, memory, obs, actor_state, goal_pos, goal_quat, failure_enabled):
         return checkpoint(
-            self.imagination_step, x, memory, obs, goal_pos, goal_quat, failure_enabled,
+            self.imagination_step, x, memory, obs, actor_state, goal_pos, goal_quat, failure_enabled,
             use_reentrant=False, preserve_rng_state=True,
         )
 
@@ -225,7 +231,6 @@ class WorldModelRunner:
         cfg = self.cfg
         # Start sampling uses data-dependent indexing outside the captured update.
         starts = self.groups.imagination_starts(self.buffer)
-        x = starts["x"]
         initial_features = starts["obs"]
         positions, rotations = self.reader.sample_goals(cfg.horizon, cfg.pi_batch)
         failure_enabled = cfg.failure_head and self.iteration >= cfg.failure_warmup_iters
@@ -246,6 +251,8 @@ class WorldModelRunner:
         cfg = self.cfg
         x, obs = starts["x"], starts["obs"]
         memory = unflatten_memory(starts["memory"])
+        initial_state = (starts["actor_h"].detach(), starts["actor_c"].detach())
+        actor_state = initial_state
         inputs = [initial_features]
         rewards, continues, truncations, active_rows = [], [], [], []
         active = torch.ones_like(x[:, 0], dtype=torch.bool)
@@ -261,8 +268,10 @@ class WorldModelRunner:
                     x = torch.where(live, x, starts["x"])
                     obs = torch.where(live, obs, starts["obs"])
                     memory = unflatten_memory(torch.where(live, flatten_memory(memory), starts["memory"]))
-                x, memory, obs, reward, cont, trunc, bounds = self._rollout_step(
-                    x, memory, obs, positions[t], rotations[t], failure_enabled,
+                    actor_state = tuple(torch.where(live, state, initial)
+                                        for state, initial in zip(actor_state, initial_state))
+                x, memory, obs, reward, cont, trunc, bounds, actor_state = self._rollout_step(
+                    x, memory, obs, actor_state, positions[t], rotations[t], failure_enabled,
                 )
                 inputs.append(torch.where(active[:, None], obs, 0.0))
                 contributes = active & (survival != 0)
@@ -283,7 +292,7 @@ class WorldModelRunner:
             end_inputs = inputs[end_steps, torch.arange(len(end_steps), device=x.device)]
             bootstrap = survival != 0
             end_inputs = torch.where(bootstrap[:, None], end_inputs, 0.0)
-            end_value = torch.where(bootstrap, self.critic(end_inputs), 0.0)
+            end_value = torch.where(bootstrap, self.critic(end_inputs).clamp_max(cfg.v_max), 0.0)
             objective = objective + cfg.gamma ** end_steps * survival * end_value
             actor_loss = -objective.mean() + cfg.sapg_bounds_loss_coef * bounds_loss / cfg.horizon
             grad_norm = self.optimize("actor", actor_loss)
@@ -302,7 +311,8 @@ class WorldModelRunner:
             self.critic.norm.update(inputs, valid_inputs)
             rewards = torch.where(active, rewards, 0.0)
             continues = torch.where(active, continues, 0.0)
-            targets = lambda_returns(self.critic(inputs), rewards, continues, truncated, c.gamma, c.lam).flatten()
+            values = self.critic(inputs).clamp_max(c.v_max)
+            targets = lambda_returns(values, rewards, continues, truncated, c.gamma, c.lam).clamp_max(c.v_max).flatten()
             valid = active.flatten()
             targets = torch.where(valid, targets, 0.0)
             self.critic.value_norm.update(targets[:, None], valid)

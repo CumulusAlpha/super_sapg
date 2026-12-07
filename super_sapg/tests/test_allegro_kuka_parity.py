@@ -1,5 +1,6 @@
 """Real headless GPU parity against the original task and PhysX articulation."""
 
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
@@ -24,7 +25,8 @@ class AllegroKukaParityTest(unittest.TestCase):
         with initialize_config_module(config_module="super_sapg.cfg", version_base="1.1"):
             raw = compose(config_name="config", overrides=[
                 "num_envs=16", "task.env.episodeLength=13", "task.env.actionsMovingAverage=0.65",
-                "algo.wm_hidden=[64,64]", "algo.compile=false", "algo.cuda_graph=off",
+                "algo.wm_hidden=[64,64]", "algo.actor_rnn_units=64", "algo.actor_mlp_hidden=[64,48,32]",
+                "algo.compile=false", "algo.cuda_graph=off",
             ])
         cfg = SuperSapgCfg.from_hydra_cfg(raw)
         set_seed(cfg.seed)
@@ -131,14 +133,15 @@ class AllegroKukaParityTest(unittest.TestCase):
         def gradients(checkpointed):
             torch.cuda.set_rng_state(rng, runner.device)
             x, memory, obs = x0, memory0, obs0
+            actor_state = runner.actor.init_state(len(obs))
             rewards = []
             for t in range(16):
-                args = (x, memory, obs, positions[t], rotations[t], True)
+                args = (x, memory, obs, actor_state, positions[t], rotations[t], True)
                 if checkpointed:
                     step = checkpoint(runner.imagination_step, *args, use_reentrant=False, preserve_rng_state=True)
                 else:
                     step = runner.imagination_step(*args)
-                x, memory, obs, reward, cont, _, _ = step
+                x, memory, obs, reward, cont, _, _, actor_state = step
                 rewards.append((reward * cont).mean())
             rewards = torch.stack(rewards)
             self.assertTrue(torch.isfinite(rewards).all())
@@ -148,7 +151,33 @@ class AllegroKukaParityTest(unittest.TestCase):
         for direct, recomputed in zip(eager, replay):
             self.assertTrue(torch.isfinite(recomputed).all())
             torch.testing.assert_close(direct, recomputed, atol=0, rtol=0)
-        self.assertGreater(replay[0].abs().max().item(), 0)
+        grads = dict(zip(dict(runner.actor.named_parameters()), replay))
+        for name in ("leader", "rnn.weight_ih", "rnn.weight_hh"):
+            self.assertGreater(grads[name].abs().max().item(), 0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA and Inductor")
+    def test_training_with_fullgraph_compile_and_cuda_graph_replay(self):
+        cfg = replace(
+            self.runner.cfg, compile=True, cuda_graph="wm-actor-critic", failure_warmup_iters=5,
+            wm_window=2, wm_batch=16, wm_batches=1, horizon=3, pi_batch=16, critic_epochs=1,
+            actor_rnn_units=768, actor_mlp_hidden=(768, 512, 256), profile=False,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            runner = WorldModelRunner(self.runner.env, cfg, Path(directory))
+            try:
+                for iteration in range(10):
+                    runner.iteration = iteration
+                    stats = runner.train_iteration()
+                    for key in ("wm_loss", "actor_loss", "critic_loss", "failure_loss", "actor_grad_norm"):
+                        self.assertTrue(torch.isfinite(stats[key]), key)
+                    if iteration in (4, 9):
+                        self.assertEqual(runner._actor_failure_enabled, iteration >= cfg.failure_warmup_iters)
+                        for update in (runner._wm_update, runner._actor_graph, runner._critic_update):
+                            self.assertIsNotNone(update.graph)
+                self.assertEqual(sum(runner.nonfinite.values()).item(), 0)
+                self.assertEqual(runner.policy_ema.updates.item(), 10)
+            finally:
+                runner.close()
 
 
 if __name__ == "__main__":
