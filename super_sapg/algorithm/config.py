@@ -106,5 +106,7 @@ class SuperSapgCfg:
                 or self.sapg_follower_std_high < self.sapg_follower_std_low
                 or not 0 < self.sapg_follower_emb_scale_low <= self.sapg_follower_emb_scale):
             raise ValueError("Exploration and follower offset ranges must be ordered")
-        if self.cuda_graph not in ("off", "wm-critic"):
-            raise ValueError("cuda_graph must be off or wm-critic")
+        if self.cuda_graph not in ("off", "wm-critic", "wm-actor-critic"):
+            raise ValueError("cuda_graph must be off, wm-critic, or wm-actor-critic")
+        if self.cuda_graph == "wm-actor-critic" and self.device.startswith("cuda") and not self.compile:
+            raise ValueError("cuda_graph=wm-actor-critic requires compile=true for the actor's checkpointed rollout")

@@ -11,6 +11,7 @@ import torch
 from hydra import compose, initialize_config_module
 from torch.utils.checkpoint import checkpoint
 
+from super_sapg.algorithm.acceleration import CudaUpdateGraph
 from super_sapg.algorithm.buffer import ReplayBuffer
 from super_sapg.algorithm.checkpoint import load_actor, read_checkpoint, restore_training, save_training
 from super_sapg.algorithm.common import PolicyEMA
@@ -61,6 +62,8 @@ class SuperSapgTest(unittest.TestCase):
         self.assertEqual((raw.task.env.numEnvs, cfg.num_envs), (264, 264))
         self.assertEqual(raw.eval.num_envs, 64)
         self.assertEqual((cfg.horizon, cfg.imagination_obs_noise, cfg.seed, cfg.wm_hidden), (20, False, 78, (128, 64)))
+        self.assertEqual(cfg.cuda_graph, "wm-actor-critic")
+        self.assertEqual(SuperSapgCfg.from_hydra_cfg(config("algo.compile=false")).cuda_graph, "wm-critic")
         self.assertFalse(cfg.save_replay)
         self.assertTrue(SuperSapgCfg.from_hydra_cfg(config("algo.save_replay=true")).save_replay)
         with self.assertRaises(ValueError):
@@ -244,14 +247,22 @@ class SuperSapgTest(unittest.TestCase):
         runner.imagination_transition = transition
         step = torch.compile(runner.checkpoint_imagination_step, fullgraph=True, dynamic=False)
         obs = clean_obs(16).cuda()
-        result = step(obs, {}, obs, None, None, False)
-        action = result[4]
-        self.assertGreater(action.abs().max().item(), 0)
-        # Recover the realized noisy scalar from the forward tanh output.
-        # Its analytic derivative checks the backward's actual noise realization.
-        expected = ((1 - action.detach().square()) * action.detach().atanh() / gain.detach()).sum()
-        actual = torch.autograd.grad(action.sum(), gain)[0]
-        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+        def action_and_gradient(obs):
+            action = step(obs, {}, obs, None, None, False)[4]
+            return action.detach(), torch.autograd.grad(action.sum(), gain)[0]
+
+        update = CudaUpdateGraph(action_and_gradient, obs.device)
+        while update.warmup_steps:
+            update(obs)
+        first, second = update(obs), update(obs)
+        self.assertIsNotNone(update.graph)
+        self.assertFalse(torch.equal(first[0], second[0]))
+        for action, actual in (first, second):
+            self.assertGreater(action.abs().max().item(), 0)
+            # Recover the realized noisy scalar from the forward tanh output.
+            expected = ((1 - action.square()) * action.atanh() / gain.detach()).sum()
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
 
     def test_replay_holdout_mask_failure_and_starts(self):
         replay = ReplayBuffer(7, 16, "cpu", 0.25)
@@ -307,6 +318,7 @@ class SuperSapgTest(unittest.TestCase):
         runner = object.__new__(WorldModelRunner)
         runner.cfg = replace(self.cfg, gamma=0.5, horizon=3, pi_batch=2)
         runner.iteration = 0
+        runner.capture_actor = False
         runner.wm = runner.fail_head = torch.nn.Identity()
         gain = torch.tensor(1.0, requires_grad=True)
         starts = {

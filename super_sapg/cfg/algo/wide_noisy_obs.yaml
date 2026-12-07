@@ -59,7 +59,7 @@ curriculum_step_ratio: 0.1
 # Performance and Profiling
 amp: true
 compile: true
-cuda_graph: wm-critic
+cuda_graph: ${if:${.compile},wm-actor-critic,wm-critic}
 profile: true
 
 # Logging and Checkpointing

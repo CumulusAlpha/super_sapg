@@ -1,6 +1,7 @@
 """Collect native transitions, fit the world model, then optimize leader imagination."""
 
 import math
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -47,12 +48,13 @@ class WorldModelRunner:
         self.fail_head = FailureHead().to(self.device)
         self.policy_ema = PolicyEMA(self.actor, cfg.pi_ema)
         self.modules = {"wm": self.wm, "actor": self.actor, "critic": self.critic, "failure": self.fail_head}
-        self.capture = self.device.type == "cuda" and cfg.cuda_graph == "wm-critic"
+        self.capture = self.device.type == "cuda" and cfg.cuda_graph != "off"
+        self.capture_actor = self.capture and cfg.cuda_graph == "wm-actor-critic"
         self.optimizers = {}
         for name, model in self.modules.items():
             if name == "failure" and not cfg.failure_head:
                 continue
-            capturable = self.capture and name != "actor"
+            capturable = self.capture_actor if name == "actor" else self.capture
             lr = torch.tensor(cfg.lr, device=self.device) if capturable else cfg.lr
             options = dict(lr=lr, fused=self.device.type == "cuda", capturable=capturable)
             if name == "actor":
@@ -88,6 +90,8 @@ class WorldModelRunner:
     def _make_graphs(self):
         self._wm_update = CudaUpdateGraph(self.world_model_update, self.device) if self.capture else self.world_model_update
         self._critic_update = CudaUpdateGraph(self.critic_update, self.device) if self.capture else self.critic_update
+        self._actor_graph = None
+        self._actor_failure_enabled = None
 
     @torch.no_grad()
     def collect(self, steps):
@@ -219,13 +223,31 @@ class WorldModelRunner:
 
     def policy_update(self, timings=None):
         cfg = self.cfg
+        # Start sampling uses data-dependent indexing outside the captured update.
         starts = self.groups.imagination_starts(self.buffer)
-        x, obs = starts["x"], starts["obs"]
-        memory = unflatten_memory(starts["memory"])
+        x, memory = starts["x"], unflatten_memory(starts["memory"])
         priv = self.mdp.privileged(x, memory, self.mdp.geometry(x, memory))
+        initial_features = torch.cat((starts["obs"], priv), -1)
         positions, rotations = self.reader.sample_goals(cfg.horizon, cfg.pi_batch)
         failure_enabled = cfg.failure_head and self.iteration >= cfg.failure_warmup_iters
-        inputs = [torch.cat((obs, priv), -1)]
+        update = partial(self.actor_update, failure_enabled=failure_enabled)
+        if self.capture_actor:
+            if failure_enabled != self._actor_failure_enabled:
+                # The failure head changes the recorded operations after its warmup.
+                self._actor_graph = CudaUpdateGraph(update, self.device)
+                self._actor_failure_enabled = failure_enabled
+            update = self._actor_graph
+        stats, trajectory = update(starts, initial_features, positions, rotations)
+        if timings is not None:
+            timings.mark("actor")
+        stats.update(self._critic_update(*trajectory))
+        return stats
+
+    def actor_update(self, starts, initial_features, positions, rotations, *, failure_enabled):
+        cfg = self.cfg
+        x, obs = starts["x"], starts["obs"]
+        memory = unflatten_memory(starts["memory"])
+        inputs = [initial_features]
         rewards, continues, truncations, active_rows = [], [], [], []
         active = torch.ones_like(x[:, 0], dtype=torch.bool)
         survival = torch.ones_like(x[:, 0])
@@ -266,15 +288,12 @@ class WorldModelRunner:
             objective = objective + cfg.gamma ** end_steps * survival * end_value
             actor_loss = -objective.mean() + cfg.sapg_bounds_loss_coef * bounds_loss / cfg.horizon
             grad_norm = self.optimize("actor", actor_loss)
-        if timings is not None:
-            timings.mark("actor")
         rewards = torch.stack(rewards)
         stats = dict(actor_loss=actor_loss.detach(), actor_grad_norm=grad_norm,
                      imag_reward=rewards.sum() / active_rows.sum().clamp_min(1),
                      survival=survival.detach().mean(), leader_imag_return=objective.detach().mean())
-        stats.update(self._critic_update(inputs.detach(), rewards,
-                                         torch.stack(continues), torch.stack(truncations), active_rows))
-        return stats
+        trajectory = inputs.detach(), rewards, torch.stack(continues), torch.stack(truncations), active_rows
+        return stats, trajectory
 
     def critic_update(self, inputs, rewards, continues, truncated, active):
         c = self.cfg

@@ -42,7 +42,7 @@ class CudaUpdateGraph:
                 self.graph = graph
         # Capture records work. Replay executes the update for this batch.
         self.graph.replay()
-        return {name: value.clone() for name, value in self.outputs.items()}
+        return tree_map(torch.clone, self.outputs)
 
     @staticmethod
     @torch.no_grad()
