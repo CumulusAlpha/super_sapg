@@ -18,7 +18,7 @@ run_name: ""
 log_dir: runs/super_sapg
 
 eval:
-  num_envs: 64  # Evaluation launches its own environments; do not reuse the training count.
+  num_envs: 100  # Evaluation launches its own environments; do not reuse the training count.
   episodes: 256
   max_steps: null  # Use the native player limit unless explicitly overridden.
   ema: true

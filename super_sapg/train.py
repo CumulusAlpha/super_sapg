@@ -9,6 +9,7 @@ import sys
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
+from .code_state import store_code_state
 from .config import SuperSapgCfg
 
 
@@ -61,6 +62,7 @@ def main(cfg: DictConfig):
         cfg.run_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
     env = make_env(cfg, algo.curriculum_step_ratio)
     log_dir = Path(cfg.log_dir) / cfg.run_name
+    store_code_state(log_dir)
     runner = WorldModelRunner(env, algo, log_dir)
     try:
         if cfg.checkpoint:
