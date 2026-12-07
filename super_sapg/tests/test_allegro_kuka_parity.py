@@ -10,12 +10,12 @@ from hydra import compose, initialize_config_module
 from torch.utils.checkpoint import checkpoint
 from isaacgymenvs.utils.utils import set_seed
 
-from super_sapg.config import SuperSapgCfg
-from super_sapg.mdp import REWARD_SCALE
-from super_sapg.rotations import mat_to_quat, mv
-from super_sapg.runner import WorldModelRunner
-from super_sapg.state import apply_action, unpack
-from super_sapg.train import make_env
+from super_sapg.algorithm.config import SuperSapgCfg
+from super_sapg.algorithm.runner import WorldModelRunner
+from super_sapg.tasks.env import make_env
+from super_sapg.tasks.mdp import REWARD_SCALE
+from super_sapg.tasks.rotations import mat_to_quat, mv
+from super_sapg.tasks.state import apply_action, unpack
 
 
 class AllegroKukaParityTest(unittest.TestCase):

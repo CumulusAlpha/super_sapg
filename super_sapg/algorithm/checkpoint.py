@@ -7,10 +7,10 @@ import random
 import numpy as np
 import torch
 
+from ..tasks.mdp import OBS_DIM
+from ..tasks.state import ACTION_DIM
 from .config import SuperSapgCfg
-from .mdp import OBS_DIM
 from .networks import AnchoredSapgActor
-from .state import ACTION_DIM
 
 CHECKPOINT_VERSION = 1
 

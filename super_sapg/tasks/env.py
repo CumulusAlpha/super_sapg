@@ -1,16 +1,11 @@
-"""Hydra entry point for native IsaacGym training."""
+"""Initialize IsaacGym and construct the native AllegroKuka training environment."""
 
-from datetime import datetime
 import os
 from pathlib import Path
 import shutil
 import sys
 
-import hydra
 from omegaconf import DictConfig, OmegaConf
-
-from .code_state import store_code_state
-from .config import SuperSapgCfg
 
 
 def prepare_isaacgym():
@@ -45,33 +40,3 @@ def make_env(cfg: DictConfig, curriculum_step_ratio: float = 1.0):
         graphics_device_id=cfg.graphics_device_id, headless=cfg.headless,
         virtual_screen_capture=False, force_render=not cfg.headless,
     )
-
-
-@hydra.main(version_base="1.1", config_path="./cfg", config_name="config")
-def main(cfg: DictConfig):
-    prepare_isaacgym()
-    import torch
-    from isaacgymenvs.utils.utils import set_seed
-
-    from .runner import WorldModelRunner
-
-    algo = SuperSapgCfg.from_hydra_cfg(cfg)
-    torch.set_float32_matmul_precision("high")
-    set_seed(algo.seed)
-    if not cfg.run_name:
-        cfg.run_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
-    env = make_env(cfg, algo.curriculum_step_ratio)
-    log_dir = Path(cfg.log_dir) / cfg.run_name
-    store_code_state(log_dir)
-    runner = WorldModelRunner(env, algo, log_dir)
-    try:
-        if cfg.checkpoint:
-            runner.load(cfg.checkpoint)
-        OmegaConf.save(cfg, log_dir / "config.yaml", resolve=True)
-        runner.learn()
-    finally:
-        runner.close()
-
-
-if __name__ == "__main__":
-    main()

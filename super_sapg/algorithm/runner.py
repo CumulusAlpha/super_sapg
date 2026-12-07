@@ -7,15 +7,15 @@ import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from ..tasks.mdp import OBS_DIM, PRIV_DIM, REWARD_SCALE
+from ..tasks.sim import SimReader
+from ..tasks.state import ACTION_DIM, apply_action, difference, dynamics_state, flatten_memory, unflatten_memory
 from .acceleration import CudaUpdateGraph, PhaseTimings
 from .buffer import ReplayBuffer
 from .checkpoint import restore_training, save_training
 from .common import PolicyEMA, freeze_parameters
-from .mdp import OBS_DIM, PRIV_DIM, REWARD_SCALE
 from .networks import AnchoredSapgActor, Critic, FailureHead, WorldModel
 from .sapg import SapgGroups
-from .sim import SimReader
-from .state import ACTION_DIM, apply_action, difference, dynamics_state, flatten_memory, unflatten_memory
 
 
 def lambda_returns(values, rewards, continues, truncated, gamma, lam):

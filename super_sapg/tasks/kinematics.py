@@ -7,7 +7,7 @@ import torch
 
 from .rotations import axis_angle_to_mat, mm, mv
 
-URDF = (Path(__file__).resolve().parents[1] / "assets/urdf/kuka_allegro_description"
+URDF = (Path(__file__).resolve().parents[2] / "assets/urdf/kuka_allegro_description"
         / "kuka_allegro_touch_sensor.urdf")
 PALM_LINK = "iiwa7_link_7"
 FINGERTIP_LINKS = ("index_link_3", "middle_link_3", "ring_link_3", "thumb_link_3")

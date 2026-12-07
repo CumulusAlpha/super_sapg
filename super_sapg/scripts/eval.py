@@ -5,8 +5,8 @@ from copy import deepcopy
 import hydra
 from omegaconf import DictConfig
 
-from .config import SuperSapgCfg
-from .train import prepare_isaacgym
+from ..algorithm.config import SuperSapgCfg
+from ..tasks.env import prepare_isaacgym
 
 
 class PlaybackEnv:
@@ -32,7 +32,7 @@ class PlaybackEnv:
                 print(f"Native rigid body export unavailable for this asset (missing {error}).", flush=True)
 
 
-@hydra.main(version_base="1.1", config_path="./cfg", config_name="config")
+@hydra.main(version_base="1.1", config_path="pkg://super_sapg.cfg", config_name="config")
 def main(cfg: DictConfig):
     if not cfg.checkpoint or cfg.eval.episodes <= 0:
         raise ValueError("Evaluation requires a checkpoint and a positive episode count")
@@ -50,8 +50,8 @@ def main(cfg: DictConfig):
     from rl_games.common.env_configurations import get_env_info
     from rl_games.common.player import BasePlayer
 
-    from .checkpoint import load_actor
-    from .sim import SimReader
+    from ..algorithm.checkpoint import load_actor
+    from ..tasks.sim import SimReader
 
     algo = SuperSapgCfg.from_hydra_cfg(cfg)
     set_seed(algo.seed)

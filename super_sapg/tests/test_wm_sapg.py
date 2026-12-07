@@ -11,15 +11,15 @@ import torch
 from hydra import compose, initialize_config_module
 from torch.utils.checkpoint import checkpoint
 
-from super_sapg.buffer import ReplayBuffer
-from super_sapg.checkpoint import load_actor, read_checkpoint, restore_training, save_training
-from super_sapg.common import PolicyEMA
-from super_sapg.config import SuperSapgCfg
-from super_sapg.mdp import AllegroKukaMDP, KEYPOINTS_GOAL, KEYPOINTS_PALM, OBJECT_QUAT, OBS_DIM, PRIV_DIM
-from super_sapg.networks import AnchoredSapgActor, Critic
-from super_sapg.runner import WorldModelRunner, lambda_returns
-from super_sapg.sapg import SapgGroups
-from super_sapg.state import ACTION_DIM, MEMORY_DIMS, STATE_DIM, flatten_memory
+from super_sapg.algorithm.buffer import ReplayBuffer
+from super_sapg.algorithm.checkpoint import load_actor, read_checkpoint, restore_training, save_training
+from super_sapg.algorithm.common import PolicyEMA
+from super_sapg.algorithm.config import SuperSapgCfg
+from super_sapg.algorithm.networks import AnchoredSapgActor, Critic
+from super_sapg.algorithm.runner import WorldModelRunner, lambda_returns
+from super_sapg.algorithm.sapg import SapgGroups
+from super_sapg.tasks.mdp import AllegroKukaMDP, KEYPOINTS_GOAL, KEYPOINTS_PALM, OBJECT_QUAT, OBS_DIM, PRIV_DIM
+from super_sapg.tasks.state import ACTION_DIM, MEMORY_DIMS, STATE_DIM, flatten_memory
 
 
 def config(*overrides):
@@ -54,7 +54,7 @@ class SuperSapgTest(unittest.TestCase):
         self.mdp.cfg = self.cfg
 
     def test_hydra_composition_and_validation(self):
-        raw = config("task=AllegroKuka", "algo=wide_noisy_obs", "num_envs=264", "algo.horizon=20",
+        raw = config("task=AllegroKuka", "algo=wide_noisy_obs", "num_envs=264", "eval.num_envs=64", "algo.horizon=20",
                      "algo.imagination_obs_noise=False", "seed=78", "algo.wm_hidden=[128,64]")
         cfg = SuperSapgCfg.from_hydra_cfg(raw)
         self.assertEqual((raw.task.name, raw.task.env.subtask), ("AllegroKuka", "reorientation"))

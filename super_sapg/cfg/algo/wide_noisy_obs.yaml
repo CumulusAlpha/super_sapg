@@ -1,6 +1,9 @@
+# Training and Data Collection
 max_iterations: 15000
 buffer_steps: 1000
 utd: 0.8
+
+# World Model
 wm_window: 8
 wm_batches: 10
 wm_batch: 1024
@@ -8,19 +11,29 @@ wm_hidden: [2048, 2048, 2048]
 wm_failure_frac: 0.25
 wm_failure_horizon: 16
 holdout_fraction: 0.1
+
+# Imagined Trajectories and Actor
 horizon: 16
 pi_batch: 1024
+pi_ema: 0.995
+
+# Critic and Return Estimation
 critic_epochs: 5
 critic_minibatches: 4
 gamma: 0.99
 lam: 0.95
+
+# Learning Rate and Decay
 lr: 2e-4
 lr_decay_iters: 250000
 lr_final_ratio: 0.03
-pi_ema: 0.995
+
+# Failure Prediction
 failure_head: true
 failure_warmup_iters: 300
 failure_clip: 0.1
+
+# SAPG Groups, Embeddings, and Exploration
 sapg_num_groups: 4
 sapg_group_embedding_dim: 32
 sapg_bounds_loss_coef: 1e-4
@@ -31,17 +44,25 @@ sapg_leader_std_final: 0.15
 sapg_follower_std_high: 2.0
 sapg_follower_std_low: 0.4
 sapg_follower_std_final_ratio: 0.5
+
+# Observation Noise in Imagined Trajectories
 imagination_obs_noise: true
 joint_noise: 0.06
 object_pos_noise: 0.008
 object_quat_noise: 0.05
 object_rotation_outlier_prob: 0.02
+
+# Curriculum Learning
 # Fraction of the native curriculum interval, in real vectorized simulator steps.
 curriculum_step_ratio: 0.1
+
+# Performance and Profiling
 amp: true
 compile: true
 cuda_graph: wm-critic
 profile: true
+
+# Logging and Checkpointing
 save_interval: 1000
 log_interval: 50
 save_replay: false

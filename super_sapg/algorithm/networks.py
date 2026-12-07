@@ -3,8 +3,8 @@
 import torch
 from torch import nn
 
+from ..tasks.state import ACTION_DIM, DELTA_DIM, DYNAMICS_DIM, NUM_JOINTS, STATE_DIM, integrate
 from .common import EmpiricalNorm, RunningNorm, mlp
-from .state import ACTION_DIM, DELTA_DIM, DYNAMICS_DIM, NUM_JOINTS, STATE_DIM, integrate
 
 
 class WorldModel(nn.Module):
