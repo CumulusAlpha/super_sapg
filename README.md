@@ -13,19 +13,19 @@ This repository contains the official implementation for the algorithm **Split a
 We evaluate SAPG on a variety of complex robotic tasks and find that it outperforms state-of-the-art algorithms such as DexPBT [[1]](#1) and PPO [[2]](#2). In all environments, SAPG obtains the highest asympototic successes/reward, while also being most sample-efficient in nearly all situations. 
 
 ## Training
-Use one of the following commands to train a policy using SAPG for any of the IsaacGym environments
+Complete the [Quickstart](#quickstart) before running the training commands. For World-Model-based SAPG, run `bash scripts/train_super_sapg.sh` from the repository root.
+
+Use the following commands to train a policy with the original SAPG implementation.
 
 ```bash
-conda activate sapg
-export LD_LIBRARY_PATH=$(conda info --base)/envs/sapg/lib:$LD_LIBRARY_PATH
 # For Allegro Kuka tasks - Reorientation, Regrasping and Throw
-./scripts/train_allegro_kuka.sh <TASK> <EXPERIMENT_PREFIX> 1 <NUM_ENVS> [] --sapg --lstm --num-expl-coef-blocks=<NUMBER_OF_SAPG_BLOCKS> --wandb-entity <ENTITY_NAME> --ir-type=entropy --ir-coef-scale=<ENTROPY_COEFFICIENT_SCALE>
+uv run bash scripts/train_allegro_kuka.sh <TASK> <EXPERIMENT_PREFIX> 1 <NUM_ENVS> [] --sapg --lstm --num-expl-coef-blocks=<NUMBER_OF_SAPG_BLOCKS> --wandb-entity <ENTITY_NAME> --ir-type=entropy --ir-coef-scale=<ENTROPY_COEFFICIENT_SCALE>
 
 # For Allegro Kuka Two Arms tasks - Reorientation and Regrasping
-./scripts/train_allegro_kuka_two_arms.sh <TASK> <EXPERIMENT_PREFIX> 1 <NUM_ENVS> [] --sapg --lstm --num-expl-coef-blocks=<NUMBER_OF_SAPG_BLOCKS> --wandb-entity <ENTITY_NAME> --ir-type=entropy --ir-coef-scale=<ENTROPY_COEFFICIENT_SCALE>
+uv run bash scripts/train_allegro_kuka_two_arms.sh <TASK> <EXPERIMENT_PREFIX> 1 <NUM_ENVS> [] --sapg --lstm --num-expl-coef-blocks=<NUMBER_OF_SAPG_BLOCKS> --wandb-entity <ENTITY_NAME> --ir-type=entropy --ir-coef-scale=<ENTROPY_COEFFICIENT_SCALE>
 
 # For Shadow Hand and Allegro Hand
-./scripts/train.sh <ENV> <EXPERIMENT_PREFIX> 1 <NUM_ENVS> [] --sapg --lstm --num-expl-coef-blocks=<NUMBER_OF_SAPG_BLOCKS> --wandb-entity <ENTITY_NAME> --ir-type=entropy --ir-coef-scale=<ENTROPY_COEFFICIENT_SCALE>
+uv run bash scripts/train.sh <ENV> <EXPERIMENT_PREFIX> 1 <NUM_ENVS> [] --sapg --lstm --num-expl-coef-blocks=<NUMBER_OF_SAPG_BLOCKS> --wandb-entity <ENTITY_NAME> --ir-type=entropy --ir-coef-scale=<ENTROPY_COEFFICIENT_SCALE>
 ```
 
 ### Distributed training
@@ -34,45 +34,34 @@ The code supports distributed training too. The template for multi-GPU training 
 
 ```bash
 # Distributed training for the AllegroKuka tasks 
-./scripts/train_allegro_kuka.sh <TASK> <EXPERIMENT_PREFIX> <NUM_PROCESSES> <NUM_ENVS_PER_PROCESS> [] --sapg --lstm --num-expl-coef-blocks=<NUMBER_OF_SAPG_BLOCKS> --wandb-entity <ENTITY_NAME> --ir-type=entropy --ir-coef-scale=<ENTROPY_COEFFICIENT_SCALE> --multi-gpu
+uv run bash scripts/train_allegro_kuka.sh <TASK> <EXPERIMENT_PREFIX> <NUM_PROCESSES> <NUM_ENVS_PER_PROCESS> [] --sapg --lstm --num-expl-coef-blocks=<NUMBER_OF_SAPG_BLOCKS> --wandb-entity <ENTITY_NAME> --ir-type=entropy --ir-coef-scale=<ENTROPY_COEFFICIENT_SCALE> --multi-gpu
 ```
 
 ## Inference
-To visualize performance of one of your checkpoints, execute run the following commands
+The World-Model-based SAPG evaluation and Viser playback commands are in [command.md](command.md).
+
+To visualize a checkpoint from the original SAPG implementation, run the following command with an X server on `DISPLAY=:99`.
 
 ```bash
-conda activate sapg
-export LD_LIBRARY_PATH=$(conda info --base)/envs/sapg/lib:$LD_LIBRARY_PATH
-python3 play.py --checkpoint <PATH_TO_CHECKPOINT> --num_envs <NUM_ENVS>
+uv run python run_test.py --checkpoint <PATH_TO_CHECKPOINT> --num_envs <NUM_ENVS>
 ```
 
 **Note**: The path to the checkpoint must be its original path when the checkpoint was created to ensure that evaluation can be run using the correct config. 
 
 ## Quickstart
 
-Clone the repository and create a Conda environment using the ```env.yaml``` file.
-```bash
-conda env create -f env.yaml
-conda activate sapg
-```
+On Linux x86-64, install uv and a C++ compiler for `pysdf`. Download [Isaac Gym Preview 4](https://developer.nvidia.com/isaac-gym) and extract it under `vendor/` so the repository contains `vendor/isaacgym/python/setup.py`. The build for `pysdf` uses local Eigen headers when available and otherwise downloads Eigen during the build.
 
-Download the Isaac Gym Preview 4 release from the [website](https://developer.nvidia.com/isaac-gym) and executing the following after unzipping the downloaded file
-```bash
-cd isaacgym/python
-pip install -e .
-```
+Run these commands from the repository root.
 
-Now, in the root folder of the repository, execute the following commands,
 ```bash
-cd rl_games
-pip install -e . 
-cd ..
-pip install -e .
+uv python install 3.8.20
+uv sync
 ```
 
 ### Reproducing performance
  
-We provide the exact commands which can be used to reproduce the performance of policies trained with SAPG as well as PPO on different environments
+The following commands reproduce SAPG and PPO training runs. Prefix each command with `uv run` to use the project environment.
 
 ```bash
 # Allegro Kuka Regrasping

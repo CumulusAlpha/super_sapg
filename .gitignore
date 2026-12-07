@@ -32,6 +32,8 @@ outputs/
 *.hydra*
 /isaacgymenvs/wandb
 .*env
+/.venv/
+/vendor/
 saved_data*
 archive
 !visualization/wandb_utils.py

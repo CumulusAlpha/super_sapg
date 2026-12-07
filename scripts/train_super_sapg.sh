@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-exec .venv/bin/python -m super_sapg.scripts.train "$@"
+exec uv run python -m super_sapg.scripts.train "$@"

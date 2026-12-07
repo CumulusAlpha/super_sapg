@@ -138,7 +138,7 @@ class AllegroKukaParityTest(unittest.TestCase):
                     step = checkpoint(runner.imagination_step, *args, use_reentrant=False, preserve_rng_state=True)
                 else:
                     step = runner.imagination_step(*args)
-                x, memory, obs, _, reward, cont, _, _ = step
+                x, memory, obs, reward, cont, _, _ = step
                 rewards.append((reward * cont).mean())
             rewards = torch.stack(rewards)
             self.assertTrue(torch.isfinite(rewards).all())
