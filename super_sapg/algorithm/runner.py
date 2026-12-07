@@ -1,6 +1,7 @@
 """Collect native transitions, fit the world model, then optimize leader imagination."""
 
 import math
+import shutil
 from functools import partial
 from pathlib import Path
 
@@ -411,6 +412,19 @@ class WorldModelRunner:
     def load(self, path):
         restore_training(self, path)
         self._make_graphs()
+        self._resume_logs(Path(path).resolve().parent)
+
+    def _resume_logs(self, source_dir):
+        """Copy prior TensorBoard events into log_dir and reopen the writer at the resumed step."""
+        from torch.utils.tensorboard import SummaryWriter
+
+        self.writer.close()
+        if source_dir != self.log_dir.resolve():
+            for event_file in sorted(source_dir.glob("events.out.tfevents.*")):
+                dest = self.log_dir / event_file.name
+                if not dest.exists():
+                    shutil.copy2(event_file, dest)
+        self.writer = SummaryWriter(str(self.log_dir), purge_step=self.iteration)
 
     def close(self):
         self.writer.close()
