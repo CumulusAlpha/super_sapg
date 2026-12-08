@@ -51,7 +51,6 @@ def main(cfg: DictConfig):
     from rl_games.common.player import BasePlayer
 
     from ..algorithm.checkpoint import load_actor
-    from ..algorithm.networks import reset_actor_state
     from ..tasks.sim import SimReader
 
     algo = SuperSapgCfg.from_hydra_cfg(cfg)
@@ -91,7 +90,7 @@ def main(cfg: DictConfig):
         def env_step(self, env, actions):
             obs, rewards, done, info = super().env_step(env, actions)
             next_done = done.to(device=obs.device, dtype=torch.bool)
-            self.actor_state = reset_actor_state(self.actor_state, self.prev_done | next_done)
+            self.actor_state = self.model.reset_state(self.actor_state, self.prev_done | next_done)
             self.prev_done = next_done
             return obs, rewards, done, info
 

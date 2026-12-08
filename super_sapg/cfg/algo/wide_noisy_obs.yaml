@@ -16,6 +16,9 @@ holdout_fraction: 0.1
 horizon: 16
 pi_batch: 2048
 pi_ema: 0.995
+actor_network: mlp
+# MLP stack length or LSTM burn-in length plus the current observation.
+actor_history_len: 16
 actor_rnn_units: 768
 actor_mlp_hidden: [768, 512, 256]
 
@@ -26,7 +29,7 @@ gamma: 0.99
 lam: 0.95
 # Cap bootstrapped values and lambda targets in scaled reward units.
 # At gamma=0.99, a goal bonus of 10 every step would return 1000.
-v_max: 1500.0
+v_max: 500.0
 
 # Learning Rate and Decay
 lr: 2e-4

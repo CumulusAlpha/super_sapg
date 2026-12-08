@@ -19,6 +19,7 @@ MEMORY_DIMS = {
     "best_keypoint": 1,
     "lifted": 1,
     "near_goal_steps": 1,
+    "goal_paid": 1,
     "successes": 1,
     "progress": 1,
     "goal_reset": 1,

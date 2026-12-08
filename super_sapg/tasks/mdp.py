@@ -64,31 +64,35 @@ class AllegroKukaMDP:
         _, _, p, _, _, _ = unpack(x)
         height = 0.05 + p[:, 2:3] - memory["object_init_z"]
         goal_margin = memory["tolerance"] * self.keypoint_scale - kp
-        near_goal = (goal_margin >= 0).to(x.dtype)
+        hard_near = (goal_margin >= 0).to(x.dtype)
         if soft:
             new_lift = torch.sigmoid((height - self.lift_threshold) / 0.01)
         else:
             new_lift = (height > self.lift_threshold).to(x.dtype)
         lift_bonus = (1 - prior_lift) * new_lift
         lifted = prior_lift + lift_bonus
-        near_steps = memory["near_goal_steps"] + near_goal
+        near_steps = memory["near_goal_steps"] + hard_near
         success = (near_steps >= self.success_steps).to(x.dtype)
         if soft:
-            # Pay the full bonus once when the goal completes.
-            goal_reward = self.goal_bonus * success * (memory["near_goal_steps"] < self.success_steps)
+            soft_near = torch.sigmoid(goal_margin / 0.008)
+            prior_paid = memory["goal_paid"]
+            goal_pay = (1 - prior_paid) * soft_near
+            goal_paid = prior_paid + goal_pay
+            goal_reward = self.goal_bonus * goal_pay
         else:
-            goal_reward = (self.goal_bonus / self.success_steps) * near_goal
+            goal_paid = memory["goal_paid"]
+            goal_reward = (self.goal_bonus / self.success_steps) * hard_near
         before_reward = {**memory, "best_tip": best_tip, "best_keypoint": best_kp, "progress": memory["progress"] + 1}
         after_reward = {
             **before_reward, "best_tip": torch.minimum(best_tip, tip), "best_keypoint": torch.minimum(best_kp, kp),
             "lifted": lifted, "near_goal_steps": near_steps, "successes": memory["successes"] + success,
-            "goal_reset": success,
+            "goal_reset": success, "goal_paid": goal_paid,
         }
         if self.max_successes > 0:
             after_reward["progress"] = before_reward["progress"] * (1 - success)
         info = {
             **geometry, "height": height, "lift_bonus": lift_bonus, "lifted": lifted,
-            "near_goal": near_goal, "goal_reward": goal_reward,
+            "near_goal": hard_near, "goal_reward": goal_reward,
             "tip_improvement": (best_tip - tip).clamp(0, 10), "kp_improvement": (best_kp - kp).clamp(0, 100),
         }
         return before_reward, after_reward, info
@@ -128,6 +132,7 @@ class AllegroKukaMDP:
             "goal_quat": torch.where(switch, next_goal_quat, memory["goal_quat"]),
             "best_keypoint": torch.where(switch, -1.0, memory["best_keypoint"]),
             "near_goal_steps": torch.where(switch, 0.0, memory["near_goal_steps"]),
+            "goal_paid": torch.where(switch, 0.0, memory["goal_paid"]),
             "goal_reset": torch.zeros_like(memory["goal_reset"]),
         }
 

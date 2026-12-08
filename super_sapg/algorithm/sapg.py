@@ -20,8 +20,8 @@ class SapgGroups:
         ratio = (1 - progress) + progress * cfg.sapg_follower_std_final_ratio
         return torch.cat((ratio * self.follower_stds, self.follower_stds.new_full((1,), leader)))
 
-    def collect_raw_actions(self, actor, obs, stds, state=None):
-        mean, state = actor.action_mean(obs, self.env_groups, state)
+    def collect_raw_actions(self, actor, obs, stds, state=None, done=None):
+        mean, state = actor.action_mean(obs, self.env_groups, state=state, done=done)
         std = stds[self.env_groups, None]
         return mean + std * torch.randn_like(mean), state
 
@@ -29,10 +29,11 @@ class SapgGroups:
         half = self.cfg.pi_batch // 2
         leader = torch.full((half,), self.leader, device=self.device, dtype=torch.long)
         follower = torch.randint(self.leader, (), device=self.device)
-        return buffer.sample_starts(torch.cat((leader, follower.expand(half))), self.cfg.sapg_num_groups)
+        return buffer.sample_starts(torch.cat((leader, follower.expand(half))), self.cfg.sapg_num_groups,
+                                    history_len=self.cfg.actor_history_len)
 
     @torch.no_grad()
     def embedding_stats(self, actor):
-        embedding_weights = actor.rnn.weight_ih[:, -actor.leader.numel():]
+        embedding_weights = actor.embedding_weights()
         projection = actor.follower_offsets @ embedding_weights.T
         return {f"sapg/emb_proj_diff_group_{g}": value for g, value in enumerate(projection.norm(dim=-1))}

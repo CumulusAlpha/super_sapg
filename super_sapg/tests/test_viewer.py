@@ -116,10 +116,10 @@ class ViewerGeometryAndTrackerTest(unittest.TestCase):
 
 
 class ViewerPlaybackSmokeTest(unittest.TestCase):
-    def test_recurrent_state_tracks_done_reset_and_actor_selection(self):
+    def test_observation_history_tracks_done_reset_and_actor_selection(self):
         cfg = SimpleNamespace(sapg_group_embedding_dim=3, sapg_num_groups=4,
                               sapg_follower_emb_scale=2.0, sapg_follower_emb_scale_low=0.3,
-                              actor_rnn_units=8, actor_mlp_hidden=(8,))
+                              actor_network="mlp", actor_history_len=3, actor_mlp_hidden=(8,))
         actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg)
         playback = object.__new__(Playback)
         playback.device = torch.device("cpu")
@@ -131,11 +131,13 @@ class ViewerPlaybackSmokeTest(unittest.TestCase):
         playback.tracker = None
         playback.policy = SimpleNamespace(actors={EMA: actor, LIVE: actor}, failure=None)
         playback.metric_tensors = lambda selected: {}
-        ends = iter((torch.tensor([True, False]), torch.zeros(2, dtype=torch.bool)))
+        not_done = torch.zeros(2, dtype=torch.bool)
+        ends = iter((torch.tensor([True, False]), not_done, not_done))
+        frames = iter(torch.full_like(playback.obs, t) for t in range(1, 4))
         rewards = torch.zeros(2)
         playback.env = SimpleNamespace(
             device="cpu", num_envs=2,
-            step=lambda action: ({"obs": playback.obs}, rewards, next(ends),
+            step=lambda action: ({"obs": next(frames)}, rewards, next(ends),
                                  {"episode_cumulative": dict.fromkeys(REWARDS[1:], rewards)}),
             cur_targets=torch.zeros(2, ACTION_DIM), goal_states=torch.zeros(2, 7), rew_buf=rewards,
             keypoints_max_dist=torch.zeros(2), closest_keypoint_max_dist=torch.zeros(2),
@@ -151,34 +153,33 @@ class ViewerPlaybackSmokeTest(unittest.TestCase):
             ),
         )
         playback.select_actor(EMA)
-        with torch.no_grad():
-            _, expected = actor(playback.obs)
-            playback.step(0)
-            for part, ref in zip(playback.actor_state, expected):
-                self.assertEqual(part[0].count_nonzero().item(), 0)
-                torch.testing.assert_close(part[1], ref[1])
+        playback.step(0)
+        self.assertEqual(playback.actor_state[1].tolist(), [False, True])
+        playback.step(0)
+        torch.testing.assert_close(playback.actor_state[0][:, :, 0], torch.tensor([[1., 1., 1.], [0., 0., 1.]]))
+        playback.step(0)
+        torch.testing.assert_close(playback.actor_state[0][:, :, 0], torch.tensor([[2., 2., 2.], [0., 1., 2.]]))
 
-            _, expected = actor(playback.obs, playback.actor_state)
-            playback.step(0)
-            for part, ref in zip(playback.actor_state, expected):
-                self.assertEqual(part[0].count_nonzero().item(), 0)
-                torch.testing.assert_close(part[1], ref[1])
+        state = tuple(part.clone() for part in playback.actor_state)
+        playback.reset(1, goal_only=True)
+        torch.testing.assert_close(playback.actor_state, state)
+        playback.reset(1)
+        self.assertEqual(playback.actor_state[1].tolist(), [True, False])
 
-            playback.reset(1, goal_only=True)
-            for part, ref in zip(playback.actor_state, expected):
-                torch.testing.assert_close(part[1], ref[1])
-            playback.reset(1)
-            self.assertTrue(all(not part.count_nonzero().item() for part in playback.actor_state))
-
-            _, playback.actor_state = actor(playback.obs)
-            playback.select_actor(LIVE)
-            self.assertTrue(all(not part.count_nonzero().item() for part in playback.actor_state))
+        playback.select_actor(LIVE)
+        torch.testing.assert_close(playback.actor_state, actor.init_state(2))
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires GPU PhysX")
     def test_viewer_smoke_with_checkpoint(self) -> None:
+        for network in ("mlp", "lstm"):
+            with self.subTest(network=network):
+                self.assert_viewer_playback(network)
+
+    def assert_viewer_playback(self, network):
         with initialize_config_module(config_module="super_sapg.cfg", version_base="1.1"):
             raw = compose(config_name="config", overrides=[
-                "algo.actor_rnn_units=16", "algo.actor_mlp_hidden=[16]", "algo.wm_hidden=[16]",
+                f"algo.actor_network={network}", "algo.actor_rnn_units=16",
+                "algo.actor_mlp_hidden=[16]", "algo.wm_hidden=[16]",
             ])
         cfg = SuperSapgCfg.from_hydra_cfg(raw)
         actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg)

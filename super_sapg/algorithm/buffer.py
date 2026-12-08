@@ -27,11 +27,11 @@ class ReplayBuffer:
         self.ptr = (self.ptr + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
 
-    def sample_starts(self, source_groups, num_groups):
+    def sample_starts(self, source_groups, num_groups, history_len=1):
         """Draw valid starts from each requested group; holdout environments stay eligible."""
         row = torch.randint(self.size, (len(source_groups),), device=self.device)
-        slots = (self.num_envs + num_groups - 1) // num_groups
-        slot = torch.randint(slots, (len(source_groups),), device=self.device)
+        num_slots = (self.num_envs + num_groups - 1) // num_groups
+        slot = torch.randint(num_slots, (len(source_groups),), device=self.device)
         env = slot * num_groups + source_groups
         # Reject padding in the last slot for groups with one fewer environment.
         valid = (env < self.num_envs) & self.data["valid"][row, env.clamp_max(self.num_envs - 1)]
@@ -45,9 +45,18 @@ class ReplayBuffer:
                 replacement = candidates[torch.randint(len(candidates), (len(spots),), device=self.device)]
                 row[spots], env[spots] = replacement[:, 0], replacement[:, 1] * num_groups + group
         starts = {key: self.data[key][row, env] for key in ("x", "memory", "obs")}
-        for key in ("actor_h", "actor_c"):
-            if key in self.data:
-                starts[key] = self.data[key][row, env].float()
+        # Build the window in chronological order so it cannot wrap past the oldest row.
+        oldest = (self.ptr - self.size) % self.capacity
+        slots = torch.arange(history_len, device=self.device)
+        times = (row[:, None] - oldest) % self.capacity + slots - (history_len - 1)
+        rows = (oldest + times.clamp_min(0)) % self.capacity
+        lanes = env[:, None]
+        previous = slots < history_len - 1
+        boundary = (times < 0) | (previous & (self.data["done"][rows, lanes] | ~self.data["valid"][rows, lanes]))
+        # A done on the sampled transition ends the episode after its observation.
+        first = torch.where(boundary, slots + 1, 0).amax(dim=1, keepdim=True)
+        history_rows = rows.gather(1, torch.maximum(slots, first))
+        starts["obs_history"] = self.data["obs"][history_rows, lanes]
         starts["env"] = env
         return starts
 

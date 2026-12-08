@@ -7,9 +7,14 @@ from ..tasks.state import ACTION_DIM, DELTA_DIM, DYNAMICS_DIM, NUM_JOINTS, STATE
 from .common import EmpiricalNorm, RunningNorm, mlp
 
 
-def reset_actor_state(state, done):
-    h, c = state
-    return h.masked_fill(done[:, None], 0), c.masked_fill(done[:, None], 0)
+def init_obs_history(obs, history_len):
+    return obs[:, None, :].repeat(1, history_len, 1)
+
+
+def push_obs_history(history, obs, done=None):
+    frame = obs[:, None, :]
+    shifted = torch.cat((history[:, 1:], frame), dim=1)
+    return shifted if done is None else torch.where(done[:, None, None], frame, shifted)
 
 
 class WorldModel(nn.Module):
@@ -52,10 +57,17 @@ class AnchoredSapgActor(nn.Module):
     def __init__(self, obs_dim, action_dim, cfg):
         super().__init__()
         self.norm = EmpiricalNorm(obs_dim)
+        self.network = cfg.actor_network
+        self.history_len = cfg.actor_history_len
+        self.obs_dim = obs_dim
         dim = cfg.sapg_group_embedding_dim
-        self.rnn = nn.LSTMCell(obs_dim + dim, cfg.actor_rnn_units)
-        self.rnn_norm = nn.LayerNorm(cfg.actor_rnn_units)
-        self.net = mlp(cfg.actor_rnn_units, cfg.actor_mlp_hidden, action_dim, act=nn.ELU)
+        if self.network == "lstm":
+            self.rnn = nn.LSTMCell(obs_dim + dim, cfg.actor_rnn_units)
+            self.rnn_norm = nn.LayerNorm(cfg.actor_rnn_units)
+            features = cfg.actor_rnn_units
+        else:
+            features = obs_dim * self.history_len + dim
+        self.net = mlp(features, cfg.actor_mlp_hidden, action_dim, act=nn.ELU)
         nn.init.orthogonal_(self.net[-1].weight, gain=0.01)
         nn.init.zeros_(self.net[-1].bias)
         self.leader = nn.Parameter(torch.randn(dim))
@@ -68,21 +80,58 @@ class AnchoredSapgActor(nn.Module):
         return torch.cat((self.leader.detach() + self.follower_offsets, self.leader[None]), dim=0)
 
     def init_state(self, batch_size, device=None, dtype=None):
-        """Return zero hidden and cell states, each shaped (batch_size, hidden_size)."""
-        shape = (batch_size, self.rnn.hidden_size)
-        return (self.leader.new_zeros(shape, device=device, dtype=dtype),
-                self.leader.new_zeros(shape, device=device, dtype=dtype))
+        """Allocate recurrent tensors or a history with all lanes awaiting their first frame."""
+        if self.network == "lstm":
+            shape = (batch_size, self.rnn.hidden_size)
+            return (self.leader.new_zeros(shape, device=device, dtype=dtype),
+                    self.leader.new_zeros(shape, device=device, dtype=dtype))
+        history = self.leader.new_zeros((batch_size, self.history_len, self.obs_dim), device=device, dtype=dtype)
+        initialized = torch.zeros(batch_size, device=history.device, dtype=torch.bool)
+        return history, initialized
 
-    def action_mean(self, obs, groups=None, state=None):
-        embedding = self.leader.expand(obs.shape[0], -1) if groups is None else self.group_embeddings()[groups]
+    def reset_state(self, state, done):
+        if self.network == "lstm":
+            h, c = state
+            return h.masked_fill(done[:, None], 0), c.masked_fill(done[:, None], 0)
+        history, initialized = state
+        return history, initialized & ~done
+
+    def action_mean(self, obs, groups=None, state=None, done=None):
         if state is None:
-            state = self.init_state(obs.shape[0], obs.device, obs.dtype)
-        h, c = self.rnn(torch.cat((self.norm(obs), embedding), -1), state)
-        return self.net(self.rnn_norm(h)), (h, c)
+            state = self.init_state(len(obs), obs.device, obs.dtype)
+        if done is not None:
+            state = self.reset_state(state, done)
+        embedding = self.leader.expand(len(obs), -1) if groups is None else self.group_embeddings()[groups]
+        if self.network == "lstm":
+            h, c = self.rnn(torch.cat((self.norm(obs), embedding), -1), state)
+            return self.net(self.rnn_norm(h)), (h, c)
+        history, initialized = state
+        history = push_obs_history(history, obs, ~initialized)
+        features = torch.cat((self.norm(history).flatten(1), embedding), -1)
+        return self.net(features), (history, torch.ones_like(initialized))
 
-    def forward(self, obs, state=None):
-        mean, state = self.action_mean(obs, state=state)
+    def forward(self, obs, state=None, done=None):
+        mean, state = self.action_mean(obs, state=state, done=done)
         return mean.tanh(), state
+
+    @torch.no_grad()
+    def prepare_imagination_state(self, obs_history):
+        """Prepare the state immediately before consuming the last frame."""
+        if self.network == "mlp":
+            # Keep the state shape fixed. The first slot is dropped on the first step.
+            history = torch.cat((obs_history[:, :1], obs_history[:, :-1]), dim=1)
+            initialized = torch.ones(len(history), device=history.device, dtype=torch.bool)
+            return history, initialized
+        state = self.init_state(len(obs_history), obs_history.device, obs_history.dtype)
+        prefix = self.norm(obs_history[:, :-1])
+        embedding = self.leader.expand(*prefix.shape[:2], -1)
+        for frame in torch.cat((prefix, embedding), -1).unbind(dim=1):
+            state = self.rnn(frame, state)
+        return state
+
+    def embedding_weights(self):
+        weights = self.rnn.weight_ih if self.network == "lstm" else self.net[0].weight
+        return weights[:, -self.leader.numel():]
 
 
 class Critic(nn.Module):

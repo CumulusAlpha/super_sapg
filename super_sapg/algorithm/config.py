@@ -24,6 +24,8 @@ class SuperSapgCfg:
     holdout_fraction: float
     horizon: int
     pi_batch: int
+    actor_network: str
+    actor_history_len: int
     actor_rnn_units: int
     actor_mlp_hidden: Tuple[int, ...]
     critic_epochs: int
@@ -92,8 +94,10 @@ class SuperSapgCfg:
             raise ValueError("SAPG requires four groups, at least four environments and three embedding dimensions")
         if self.pi_batch % 2 or self.horizon * self.pi_batch % self.critic_minibatches:
             raise ValueError("pi_batch must be even and the trajectory must divide into critic minibatches")
-        if self.buffer_steps < self.wm_window:
-            raise ValueError("buffer_steps must be >= wm_window")
+        if self.actor_network not in ("mlp", "lstm"):
+            raise ValueError("actor_network must be mlp or lstm")
+        if self.buffer_steps < max(self.wm_window, self.actor_history_len):
+            raise ValueError("buffer_steps must be >= max(wm_window, actor_history_len)")
         if self.v_max == 0:
             raise ValueError("v_max must be positive")
         for name in ("gamma", "lam", "wm_failure_frac", "failure_clip", "object_rotation_outlier_prob"):

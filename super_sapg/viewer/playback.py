@@ -7,7 +7,6 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
-from ..algorithm.networks import reset_actor_state
 from ..tasks.mdp import REWARD_SCALE
 from ..tasks.rotations import mat_to_quat
 from ..tasks.sim import SimReader
@@ -69,9 +68,10 @@ class Playback:
     @torch.no_grad()
     def step(self, selected: int) -> Tuple[Dict[str, float], Dict[str, float]]:
         env = self.env
+        actor = self.policy.actors[self.actor]
         obs = self.reader.mdp.noisy_observation(self.obs) if self.obs_noise else self.obs
-        action, next_state = self.policy.actors[self.actor](obs, self.actor_state)
-        self._finite("observation or actor output", obs, action, *next_state)
+        action, next_actor_state = actor(obs, self.actor_state)
+        self._finite("observation or actor output", obs, action, *next_actor_state)
         if self.tracker is not None:
             self.tracker.before_step()
         memory = self.reader.memory() if self.policy.failure is not None else None
@@ -80,7 +80,7 @@ class Playback:
         self.obs = self.reader.canonical_obs(obs["obs"].to(self.device))
         prev_done = self.prev_done
         self.prev_done = done.to(self.device, dtype=torch.bool, copy=True)
-        self.actor_state = reset_actor_state(next_state, prev_done | self.prev_done)
+        self.actor_state = actor.reset_state(next_actor_state, prev_done | self.prev_done)
         reward = env.rew_buf.to(self.device) * REWARD_SCALE
         self.episode_return.masked_fill_(prev_done, 0)
         self.episode_return.add_(reward)
@@ -137,8 +137,9 @@ class Playback:
             env.reset_idx(ids)
             self.episode_return[model_ids] = 0
             self.prev_done[model_ids] = False
-            for state in self.actor_state:
-                state[model_ids] = 0
+            done = torch.zeros_like(self.prev_done)
+            done[model_ids] = True
+            self.actor_state = self.policy.actors[self.actor].reset_state(self.actor_state, done)
         env.set_actor_root_state_tensor_indexed()
 
         # Gym doesn't refresh rigid-body link poses after a teleport until it

@@ -12,6 +12,7 @@ from torch.utils.checkpoint import checkpoint
 from isaacgymenvs.utils.utils import set_seed
 
 from super_sapg.algorithm.config import SuperSapgCfg
+from super_sapg.algorithm.networks import init_obs_history
 from super_sapg.algorithm.runner import WorldModelRunner
 from super_sapg.tasks.env import make_env
 from super_sapg.tasks.mdp import REWARD_SCALE
@@ -25,7 +26,7 @@ class AllegroKukaParityTest(unittest.TestCase):
         with initialize_config_module(config_module="super_sapg.cfg", version_base="1.1"):
             raw = compose(config_name="config", overrides=[
                 "num_envs=16", "task.env.episodeLength=13", "task.env.actionsMovingAverage=0.65",
-                "algo.wm_hidden=[64,64]", "algo.actor_rnn_units=64", "algo.actor_mlp_hidden=[64,48,32]",
+                "algo.wm_hidden=[64,64]", "algo.actor_mlp_hidden=[64,48,32]",
                 "algo.compile=false", "algo.cuda_graph=off",
             ])
         cfg = SuperSapgCfg.from_hydra_cfg(raw)
@@ -132,16 +133,18 @@ class AllegroKukaParityTest(unittest.TestCase):
 
         def gradients(checkpointed):
             torch.cuda.set_rng_state(rng, runner.device)
-            x, memory, obs = x0, memory0, obs0
-            actor_state = runner.actor.init_state(len(obs))
+            x, memory = x0, memory0
+            history = init_obs_history(obs0, runner.cfg.actor_history_len)
+            history = runner.mdp.noisy_observation(history.flatten(0, 1)).reshape_as(history)
+            actor_state, actor_obs = runner.actor.prepare_imagination_state(history), history[:, -1]
             rewards = []
             for t in range(16):
-                args = (x, memory, obs, actor_state, positions[t], rotations[t], True)
+                args = (x, memory, actor_obs, actor_state, positions[t], rotations[t], True)
                 if checkpointed:
                     step = checkpoint(runner.imagination_step, *args, use_reentrant=False, preserve_rng_state=True)
                 else:
                     step = runner.imagination_step(*args)
-                x, memory, obs, reward, cont, _, _, actor_state = step
+                x, memory, _, reward, cont, _, _, actor_state, actor_obs = step
                 rewards.append((reward * cont).mean())
             rewards = torch.stack(rewards)
             self.assertTrue(torch.isfinite(rewards).all())
@@ -152,15 +155,20 @@ class AllegroKukaParityTest(unittest.TestCase):
             self.assertTrue(torch.isfinite(recomputed).all())
             torch.testing.assert_close(direct, recomputed, atol=0, rtol=0)
         grads = dict(zip(dict(runner.actor.named_parameters()), replay))
-        for name in ("leader", "rnn.weight_ih", "rnn.weight_hh"):
+        for name in ("leader", "net.0.weight"):
             self.assertGreater(grads[name].abs().max().item(), 0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA and Inductor")
     def test_training_with_fullgraph_compile_and_cuda_graph_replay(self):
+        for network in ("mlp", "lstm"):
+            with self.subTest(network=network):
+                self.assert_compiled_training(network)
+
+    def assert_compiled_training(self, network):
         cfg = replace(
             self.runner.cfg, compile=True, cuda_graph="wm-actor-critic", failure_warmup_iters=5,
             wm_window=2, wm_batch=16, wm_batches=1, horizon=3, pi_batch=16, critic_epochs=1,
-            actor_rnn_units=768, actor_mlp_hidden=(768, 512, 256), profile=False,
+            actor_network=network, actor_mlp_hidden=(768, 512, 256), profile=False,
         )
         with tempfile.TemporaryDirectory() as directory:
             runner = WorldModelRunner(self.runner.env, cfg, Path(directory))
@@ -168,6 +176,8 @@ class AllegroKukaParityTest(unittest.TestCase):
                 for iteration in range(10):
                     runner.iteration = iteration
                     stats = runner.train_iteration()
+                    if iteration == 0:
+                        self.assertEqual(runner.buffer.size, cfg.actor_history_len)
                     for key in ("wm_loss", "actor_loss", "critic_loss", "failure_loss", "actor_grad_norm"):
                         self.assertTrue(torch.isfinite(stats[key]), key)
                     if iteration in (4, 9):
@@ -178,6 +188,7 @@ class AllegroKukaParityTest(unittest.TestCase):
                 self.assertEqual(runner.policy_ema.updates.item(), 10)
             finally:
                 runner.close()
+                torch._dynamo.reset()
 
 
 if __name__ == "__main__":

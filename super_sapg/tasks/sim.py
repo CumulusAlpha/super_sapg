@@ -40,6 +40,7 @@ class SimReader:
             "best_keypoint": self._column(env.closest_keypoint_max_dist),
             "lifted": self._column(env.lifted_object),
             "near_goal_steps": self._column(env.near_goal_steps),
+            "goal_paid": torch.zeros((env.num_envs, 1), device=self.device, dtype=torch.float32),
             "successes": self._column(env.successes),
             "progress": self._column(env.progress_buf),
             "goal_reset": self._column(env.reset_goal_buf),

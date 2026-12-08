@@ -12,11 +12,18 @@ from ..tasks.state import ACTION_DIM
 from .config import SuperSapgCfg
 from .networks import AnchoredSapgActor
 
-CHECKPOINT_VERSION = 2
+CHECKPOINT_VERSION = 4
 
 
 def read_checkpoint(path):
     state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    if state["version"] == 3:
+        # Version 3 used the same MLP weights and stored its reset mask separately.
+        state["cfg"].update(actor_network="mlp", actor_rnn_units=768)
+        if "obs_history" in state:
+            initialized = ~(state["done"] | state.pop("history_reset"))
+            state["actor_state"] = state.pop("obs_history"), initialized
+        state["version"] = CHECKPOINT_VERSION
     if state["version"] != CHECKPOINT_VERSION:
         raise ValueError(f"Unsupported Super SAPG checkpoint version {state['version']}")
     return state
@@ -65,7 +72,10 @@ def save_training(runner, path, *, include_replay=False):
 
 def restore_training(runner, path):
     state = read_checkpoint(path)
-    matching = ("num_envs", "seed", "failure_head", "holdout_fraction", "actor_rnn_units", "actor_mlp_hidden")
+    matching = ("num_envs", "seed", "failure_head", "holdout_fraction",
+                "actor_network", "actor_history_len", "actor_mlp_hidden")
+    if runner.cfg.actor_network == "lstm":
+        matching += ("actor_rnn_units",)
     if "replay" in state:
         matching += ("buffer_steps",)
     for name in matching:
