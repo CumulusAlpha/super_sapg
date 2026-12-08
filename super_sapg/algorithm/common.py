@@ -36,9 +36,9 @@ def mlp(inp: int, hidden: List[int], out: int, act=nn.ELU, layer_norm: bool = Fa
 
 
 class RunningNorm(nn.Module):
-    """Running mean/std normalizer; updated from data without gradients, frozen after ``max_count``."""
+    """Running mean/std normalizer; updated from data without gradients, optionally frozen after ``max_count``."""
 
-    def __init__(self, dim: int, max_count: float = 2e8, eps: float = 1e-2):
+    def __init__(self, dim: int, max_count: Optional[float] = None, eps: float = 1e-2):
         super().__init__()
         self.register_buffer("mean", torch.zeros(dim))
         self.register_buffer("var", torch.ones(dim))
@@ -54,7 +54,8 @@ class RunningNorm(nn.Module):
         valid = torch.isfinite(x).all(-1)
         if mask is not None:
             valid = valid & mask.reshape(-1)
-        valid = valid & (valid.long().cumsum(0) <= (self.max_count - self.count).floor())
+        if self.max_count is not None:
+            valid = valid & (valid.long().cumsum(0) <= (self.max_count - self.count).floor())
         n = valid.sum()
         safe = torch.where(valid[:, None], x, 0.0)
         m = safe.sum(0) / n.clamp_min(1)

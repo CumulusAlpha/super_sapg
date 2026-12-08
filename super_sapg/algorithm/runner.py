@@ -21,6 +21,11 @@ from .networks import AnchoredSapgActor, Critic, FailureHead, WorldModel
 from .sapg import SapgGroups
 
 
+def learning_rate(cfg, iteration):
+    progress = min(iteration / max(cfg.max_iterations - 1, 1), 1.0)
+    return cfg.lr * (cfg.lr_final_ratio + (1 - cfg.lr_final_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
+
+
 def lambda_returns(values, rewards, continues, truncated, gamma, lam):
     """Bootstrap at truncation and stop the lambda trace at that boundary."""
     ret = values[-1]
@@ -414,8 +419,7 @@ class WorldModelRunner:
         if timings is not None:
             timings.mark("collect")
         self.update_normalizers()
-        progress = min(self.iteration / cfg.lr_decay_iters, 1)
-        lr = cfg.lr * (cfg.lr_final_ratio + (1 - cfg.lr_final_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
+        lr = learning_rate(cfg, self.iteration)
         for opt in self.optimizers.values():
             params = opt.param_groups[0]
             if params["capturable"]:

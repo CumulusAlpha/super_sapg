@@ -33,7 +33,7 @@ v_max: 500.0
 
 # Learning Rate and Decay
 lr: 2e-4
-lr_decay_iters: 250000
+# Cosine decay spans max_iterations.
 lr_final_ratio: 0.03
 
 # Failure Prediction

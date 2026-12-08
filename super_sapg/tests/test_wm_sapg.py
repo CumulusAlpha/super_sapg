@@ -17,7 +17,7 @@ from super_sapg.algorithm.checkpoint import load_actor, read_checkpoint, restore
 from super_sapg.algorithm.common import PolicyEMA
 from super_sapg.algorithm.config import SuperSapgCfg
 from super_sapg.algorithm.networks import AnchoredSapgActor, Critic, init_obs_history
-from super_sapg.algorithm.runner import WorldModelRunner, lambda_returns
+from super_sapg.algorithm.runner import WorldModelRunner, lambda_returns, learning_rate
 from super_sapg.algorithm.sapg import SapgGroups
 from super_sapg.tasks.mdp import AllegroKukaMDP, KEYPOINTS_GOAL, KEYPOINTS_PALM, OBJECT_QUAT, OBS_DIM
 from super_sapg.tasks.state import ACTION_DIM, MEMORY_DIMS, STATE_DIM, flatten_memory
@@ -84,6 +84,14 @@ class SuperSapgTest(unittest.TestCase):
             SuperSapgCfg.from_hydra_cfg(config("algo.actor_mlp_hidden=[0]"))
         with self.assertRaises(ValueError):
             SuperSapgCfg.from_hydra_cfg(config("algo.v_max=0"))
+
+    def test_learning_rate_tracks_max_iterations(self):
+        cfg = replace(self.cfg, max_iterations=11)
+        self.assertAlmostEqual(learning_rate(cfg, 0), cfg.lr)
+        self.assertAlmostEqual(learning_rate(cfg, 5), cfg.lr * (1 + cfg.lr_final_ratio) / 2)
+        self.assertAlmostEqual(learning_rate(cfg, 10), cfg.lr * cfg.lr_final_ratio)
+        self.assertAlmostEqual(learning_rate(cfg, 20), cfg.lr * cfg.lr_final_ratio)
+        self.assertAlmostEqual(learning_rate(replace(cfg, max_iterations=1), 0), cfg.lr)
 
     def test_anchored_offsets_and_leader_gradient(self):
         offsets = self.actor.follower_offsets.clone()

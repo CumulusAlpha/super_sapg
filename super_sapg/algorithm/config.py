@@ -34,7 +34,6 @@ class SuperSapgCfg:
     lam: float
     v_max: float
     lr: float
-    lr_decay_iters: int
     lr_final_ratio: float
     pi_ema: float
     failure_head: bool

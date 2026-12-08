@@ -425,7 +425,17 @@ class BasePlayer(object):
             print(f'successes: {(success_tracker/episode_tracker).numpy()}')
         print(f'num_episodes: {episode_tracker.numpy()}')
 
-    
+        if games_played == 0:
+            return None
+        metrics = {
+            'num_episodes': games_played,
+            'mean_reward': rewards_tracker.sum().item() / games_played,
+            'mean_episode_steps': episode_length_tracker.sum().item() / games_played,
+        }
+        if 'successes' in info:
+            metrics['mean_successes'] = success_tracker.sum().item() / games_played
+        return metrics
+
     def update_checkpoint(self, idx):
         chkp_list = os.path.dirname(self.loaded_checkpoint)
         def extract_episode_number(checkpoint_path):

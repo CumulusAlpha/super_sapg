@@ -27,6 +27,7 @@ eval:
   obs_noise: false
   print_stats: false
   save_obs: false
+  csv_path: null  # Append one row of metrics when set.
 
 play:
   num_envs: 1
