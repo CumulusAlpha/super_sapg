@@ -62,13 +62,16 @@ class SuperSapgCfg:
     save_interval: int
     log_interval: int
     save_replay: bool = False
+    actor_layer_norm: bool = True
+    critic_layer_norm: bool = True
+    hidden_weight_decay: float = 0.01
 
     @classmethod
     def from_hydra_cfg(cls, cfg: DictConfig) -> "SuperSapgCfg":
         values = OmegaConf.to_container(cfg.algo, resolve=True, throw_on_missing=True)
         values.update(num_envs=cfg.num_envs, seed=cfg.seed, device=cfg.rl_device)
         for field in fields(cls):
-            value = values[field.name]
+            value = values.get(field.name, field.default)
             if field.type is float and isinstance(value, (int, float, str)) and not isinstance(value, bool):
                 value = float(value)
             elif field.type == Tuple[int, ...]:

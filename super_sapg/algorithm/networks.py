@@ -67,7 +67,8 @@ class AnchoredSapgActor(nn.Module):
             features = cfg.actor_rnn_units
         else:
             features = obs_dim * self.history_len + dim
-        self.net = mlp(features, cfg.actor_mlp_hidden, action_dim, act=nn.ELU)
+        layer_norm = getattr(cfg, "actor_layer_norm", True)
+        self.net = mlp(features, cfg.actor_mlp_hidden, action_dim, act=nn.ELU, layer_norm=layer_norm)
         nn.init.orthogonal_(self.net[-1].weight, gain=0.01)
         nn.init.zeros_(self.net[-1].bias)
         self.leader = nn.Parameter(torch.randn(dim))
@@ -137,12 +138,12 @@ class AnchoredSapgActor(nn.Module):
 class Critic(nn.Module):
     """Value function for the leader on clean observations with value normalization."""
 
-    def __init__(self, dim, amp):
+    def __init__(self, dim, amp, layer_norm=True):
         super().__init__()
         self.amp = amp
         self.norm = RunningNorm(dim)
         self.value_norm = RunningNorm(1)
-        self.net = mlp(dim, [512, 512, 256, 128], 1)
+        self.net = mlp(dim, [512, 512, 256, 128], 1, layer_norm=layer_norm)
 
     def forward(self, features):
         features = self.norm(features)

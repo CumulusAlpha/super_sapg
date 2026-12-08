@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from pathlib import Path
+from runpy import run_path
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -16,7 +17,8 @@ from super_sapg.algorithm.buffer import ReplayBuffer
 from super_sapg.algorithm.checkpoint import load_actor, read_checkpoint, restore_training, save_training
 from super_sapg.algorithm.common import PolicyEMA
 from super_sapg.algorithm.config import SuperSapgCfg
-from super_sapg.algorithm.networks import AnchoredSapgActor, Critic, init_obs_history
+from super_sapg.algorithm.networks import AnchoredSapgActor, Critic, FailureHead, WorldModel, init_obs_history
+from super_sapg.algorithm.optimizers import build_optimizers
 from super_sapg.algorithm.runner import WorldModelRunner, lambda_returns, learning_rate
 from super_sapg.algorithm.sapg import SapgGroups
 from super_sapg.tasks.mdp import AllegroKukaMDP, KEYPOINTS_GOAL, KEYPOINTS_PALM, OBJECT_QUAT, OBS_DIM
@@ -64,6 +66,8 @@ class SuperSapgTest(unittest.TestCase):
         self.assertEqual(raw.eval.num_envs, 64)
         self.assertEqual((cfg.horizon, cfg.imagination_obs_noise, cfg.seed, cfg.wm_hidden), (20, False, 78, (128, 64)))
         self.assertEqual(cfg.cuda_graph, "wm-actor-critic")
+        self.assertTrue(cfg.actor_layer_norm and cfg.critic_layer_norm)
+        self.assertEqual(cfg.hidden_weight_decay, 0.01)
         self.assertEqual((cfg.actor_network, cfg.actor_history_len, cfg.actor_rnn_units, cfg.actor_mlp_hidden),
                          ("mlp", 16, 768, (768, 512, 256)))
         self.assertEqual(SuperSapgCfg.from_hydra_cfg(config("algo.actor_network=lstm")).actor_network, "lstm")
@@ -84,6 +88,8 @@ class SuperSapgTest(unittest.TestCase):
             SuperSapgCfg.from_hydra_cfg(config("algo.actor_mlp_hidden=[0]"))
         with self.assertRaises(ValueError):
             SuperSapgCfg.from_hydra_cfg(config("algo.v_max=0"))
+        with self.assertRaisesRegex(ValueError, "hidden_weight_decay"):
+            replace(cfg, hidden_weight_decay=-0.01)
 
     def test_learning_rate_tracks_max_iterations(self):
         cfg = replace(self.cfg, max_iterations=11)
@@ -92,6 +98,38 @@ class SuperSapgTest(unittest.TestCase):
         self.assertAlmostEqual(learning_rate(cfg, 10), cfg.lr * cfg.lr_final_ratio)
         self.assertAlmostEqual(learning_rate(cfg, 20), cfg.lr * cfg.lr_final_ratio)
         self.assertAlmostEqual(learning_rate(replace(cfg, max_iterations=1), 0), cfg.lr)
+        self.assertAlmostEqual(learning_rate(replace(cfg, lr_final_ratio=1.0), 10), cfg.lr)
+
+    def test_policy_mlps_normalize_only_hidden_layers(self):
+        nn = torch.nn
+        for net in (self.actor.net, Critic(OBS_DIM, False).net):
+            self.assertIsInstance(net[-1], nn.Linear)
+            for linear, norm, activation in zip(net[:-1:3], net[1::3], net[2::3]):
+                self.assertIsInstance(linear, nn.Linear)
+                self.assertIsInstance(norm, nn.LayerNorm)
+                self.assertEqual(norm.normalized_shape, (linear.out_features,))
+                self.assertIsInstance(activation, nn.ELU)
+        torch.testing.assert_close(self.actor.embedding_weights(), self.actor.net[0].weight[:, -self.actor.leader.numel():])
+        legacy_actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, replace(self.cfg, actor_layer_norm=False))
+        self.assertFalse(any(isinstance(layer, nn.LayerNorm) for layer in legacy_actor.net))
+        self.assertFalse(any(isinstance(layer, nn.LayerNorm) for layer in Critic(OBS_DIM, False, layer_norm=False).net))
+
+    def test_adamw_owns_only_intermediate_linear_weights(self):
+        for module in (self.actor, Critic(OBS_DIM, False), WorldModel([32, 24, 16], False), FailureHead()):
+            with self.subTest(module=type(module).__name__):
+                betas = (0.9, 0.95) if module is self.actor else (0.9, 0.999)
+                opts = build_optimizers(module, self.cfg.lr, capturable=False,
+                                        hidden_weight_decay=self.cfg.hidden_weight_decay, betas=betas)
+                hidden = {layer.weight for layer in module.net if isinstance(layer, torch.nn.Linear)}
+                hidden.difference_update((module.net[0].weight, module.net[-1].weight))
+                self.assertEqual(set(opts), {"adam", "adamw"} if hidden else {"adam"})
+                adam = opts["adam"].param_groups[0]
+                self.assertEqual(set(adam["params"]), set(module.parameters()) - hidden)
+                self.assertEqual((adam["betas"], adam["weight_decay"]), (betas, 0.0))
+                if hidden:
+                    adamw = opts["adamw"].param_groups[0]
+                    self.assertEqual(set(adamw["params"]), hidden)
+                    self.assertEqual((adamw["betas"], adamw["weight_decay"]), (betas, self.cfg.hidden_weight_decay))
 
     def test_anchored_offsets_and_leader_gradient(self):
         offsets = self.actor.follower_offsets.clone()
@@ -145,41 +183,54 @@ class SuperSapgTest(unittest.TestCase):
         self.assertEqual(history_grad[:, :-1].count_nonzero().item(), 0)
         self.assertGreater(recurrent_grad.abs().sum().item(), 0)
 
-    def test_collect_group_noise_and_observation(self):
+    def make_collection_runner(self):
         cfg = self.cfg
-        groups = SapgGroups(cfg, "cpu")
-        std = groups.exploration_stds(0)
-        torch.testing.assert_close(std, torch.tensor([2.0, 1.2, 0.4, 0.8]))
-        torch.testing.assert_close(groups.exploration_stds(cfg.max_iterations - 1),
-                                   torch.tensor([1.0, 0.6, 0.2, 0.15]))
         runner = object.__new__(WorldModelRunner)
-        runner.cfg, runner.actor, runner.mdp, runner.groups = cfg, self.actor, self.mdp, groups
+        runner.cfg, runner.actor, runner.mdp = cfg, self.actor, self.mdp
         runner.device, runner.iteration, runner.sim_steps = torch.device("cpu"), 0, 0
+        runner.groups = SapgGroups(cfg, runner.device)
         runner.obs = clean_obs(16)
-        runner.done = torch.arange(16) == 0
-        runner.actor_state = (init_obs_history(torch.ones_like(runner.obs), cfg.actor_history_len),
-                              torch.ones_like(runner.done))
+        runner.done = torch.zeros(16, dtype=torch.bool)
+        runner.actor_state = self.actor.init_state(16, runner.device, runner.obs.dtype)
         runner.episode_length = torch.zeros(16)
         runner.episode_return = torch.zeros(16)
-        runner.completed_episodes = torch.zeros(4)
+        runner.completed_episodes = torch.zeros(5)
         runner.group_totals = torch.zeros(2, cfg.sapg_num_groups)
         runner.group_sample_steps = 0
         runner.buffer = ReplayBuffer(8, 16, "cpu", 0.1)
         state = torch.zeros(16, STATE_DIM)
         memory = {key: torch.zeros(16, size) for key, size in MEMORY_DIMS.items()}
-        done = torch.arange(16) == 3
-        seen = {}
-
-        def step(action):
-            seen["action"] = action.clone()
-            return {"obs": runner.obs}, torch.ones(16), done, {}
-
-        runner.env = SimpleNamespace(
-            device="cpu", step=step, cur_targets=torch.zeros(16, ACTION_DIM),
+        env = runner.env = SimpleNamespace(
+            device="cpu", cur_targets=torch.zeros(16, ACTION_DIM),
             successes=torch.zeros(16), lifted_object=torch.arange(16) % 4 == 2,
+            reward=torch.ones(16), done=torch.zeros(16, dtype=torch.bool),
         )
+        env.step = lambda action: ({"obs": runner.obs}, env.reward, env.done, {})
         runner.reader = SimpleNamespace(state=lambda: state, memory=lambda: memory,
-                                        terminations=lambda: (done, torch.zeros_like(done)), canonical_obs=lambda obs: obs)
+                                        terminations=lambda: (env.done, torch.zeros_like(env.done)),
+                                        canonical_obs=lambda obs: obs)
+        return runner
+
+    def test_collect_group_noise_and_observation(self):
+        cfg = self.cfg
+        runner = self.make_collection_runner()
+        std = runner.groups.exploration_stds(0)
+        torch.testing.assert_close(std, torch.tensor([2.0, 1.2, 0.4, 0.8]))
+        torch.testing.assert_close(runner.groups.exploration_stds(cfg.max_iterations - 1),
+                                   torch.tensor([1.0, 0.6, 0.2, 0.15]))
+        runner.done[0] = True
+        runner.actor_state = (init_obs_history(torch.ones_like(runner.obs), cfg.actor_history_len),
+                              torch.ones_like(runner.done))
+        runner.env.done[3] = True
+        runner.env.success_tolerance = 0.15
+        seen = {}
+        env_step = runner.env.step
+
+        def record_step(action):
+            seen["action"] = action.clone()
+            return env_step(action)
+
+        runner.env.step = record_step
         self.assertNotIn("ep_return", runner.collection_log_stats())
         runner.env.successes[3] = 2
         noise = torch.linspace(-2, 2, 16 * ACTION_DIM).reshape(16, ACTION_DIM)
@@ -214,12 +265,12 @@ class SuperSapgTest(unittest.TestCase):
         torch.testing.assert_close(runner.collection_log_stats()["sapg/pre_tanh_abs_gt_one_group_0"],
                                    (raw[::4].abs() > 1).float().mean())
 
-        done = torch.zeros_like(done)
+        runner.env.done = torch.zeros_like(runner.env.done)
         self.assertNotIn("ep_return", runner.collect(1))
         torch.testing.assert_close(runner.actor_state[0][1, :-1], history[1, 1:])
         reset_history = runner.actor_state[0][[0, 3]]
         torch.testing.assert_close(reset_history, reset_history[:, -1:].expand_as(reset_history))
-        done = torch.arange(16) == 7
+        runner.env.done = torch.arange(16) == 7
         runner.env.successes[7] = 4
         runner.collect(1)
         reset_history = runner.actor_state[0][3]
@@ -231,15 +282,59 @@ class SuperSapgTest(unittest.TestCase):
         runner.writer = SimpleNamespace(add_scalar=lambda name, value, it: logged.update({name: float(value)}))
         runner.save = lambda path: None
         runner.train_iteration = lambda: dict(
-            wm_loss=0.0, imag_reward=0.0, actor_loss=0.0, critic_loss=0.0, nonfinite=0,
+            wm_loss=0.0, imag_reward=0.0, survival=1.0, actor_loss=0.0, critic_loss=0.0, nonfinite=0,
             sim_steps=runner.sim_steps, **runner.collection_log_stats(),
         )
-        runner.learn()
+        with patch("builtins.print") as print_log:
+            runner.learn()
         self.assertEqual((logged["done_count"], logged["ep_len"], logged["successes"]), (2, 2, 3))
         self.assertAlmostEqual(logged["ep_return"], 0.02)
+        self.assertEqual((logged["true_objective"], logged["tolerance"], logged["tolerance_progress"]), (3, 0.15, 0))
+        self.assertIn("true_objective=3  |  tolerance=0.15", print_log.call_args.args[0])
         self.assertEqual(logged["sapg/lifted_rate_group_2"], 1)
         self.assertNotIn("done_count", runner.collection_log_stats())
         self.assertEqual(runner.group_sample_steps, 0)
+
+    def test_collect_leader_objective_matches_original_sapg(self):
+        # Load the reference without initializing the IsaacGym task package in this CPU test.
+        utils_path = Path(__file__).resolve().parents[2] / "isaacgymenvs/tasks/allegro_kuka/allegro_kuka_utils.py"
+        objective = run_path(str(utils_path))["tolerance_successes_objective"]
+        runner = self.make_collection_runner()
+        env = runner.env
+        env.initial_tolerance, env.target_tolerance, env.success_tolerance = 0.3, 0.1, 0.2
+        env.reward[[0, 1]] = 100
+        env.successes[[0, 1, 3, 7]] = torch.tensor([30., 50., 2., 4.])
+
+        env.done[0] = True
+        runner.collect(1)
+        stats = runner.collection_log_stats()
+        self.assertTrue({"successes", "true_objective", "done_count", "ep_return", "ep_len"}.isdisjoint(stats))
+        self.assertAlmostEqual(stats["tolerance_progress"], 0.5)
+
+        env.done = (torch.arange(16) == 1) | (torch.arange(16) == 3)
+        runner.collect(1)
+        before_target = objective(env.success_tolerance, env.initial_tolerance, env.target_tolerance, env.successes[3])
+        stats = runner.collection_log_stats()
+        torch.testing.assert_close(stats["true_objective"], before_target, rtol=0, atol=0)
+        self.assertEqual((stats["successes"].item(), stats["done_count"].item(), stats["ep_len"].item()), (2, 1, 2))
+        self.assertAlmostEqual(stats["ep_return"].item(), 0.02)
+
+        env.success_tolerance = env.target_tolerance
+        stats = runner.collection_log_stats()
+        torch.testing.assert_close(stats["true_objective"], before_target, rtol=0, atol=0)
+        self.assertEqual(stats["tolerance_progress"], 1.0)
+
+        env.done = torch.arange(16) == 7
+        runner.collect(1)
+        at_target = objective(env.success_tolerance, env.initial_tolerance, env.target_tolerance, env.successes[7])
+        stats = runner.collection_log_stats()
+        torch.testing.assert_close(stats["true_objective"], (before_target + at_target) / 2, rtol=0, atol=0)
+        self.assertEqual((stats["successes"].item(), stats["done_count"].item()), (3, 2))
+        runner.completed_episodes.zero_()
+        env.done = torch.arange(16) == 11
+        env.successes[11] = 4
+        runner.collect(1)
+        torch.testing.assert_close(runner.collection_log_stats()["true_objective"], at_target, rtol=0, atol=0)
 
     def test_noise_preserves_keypoint_geometry(self):
         obs = clean_obs(16).requires_grad_()
@@ -386,6 +481,54 @@ class SuperSapgTest(unittest.TestCase):
             # Recover the realized noisy scalar from the forward tanh output.
             expected = ((1 - action.square()) * action.atanh() / gain.detach()).sum()
             torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_captured_adam_and_adamw_share_lr_schedule_and_skip_nonfinite_step(self):
+        device = torch.device("cuda")
+
+        def make_runner():
+            runner = object.__new__(WorldModelRunner)
+            runner.device = device
+            runner.actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, self.cfg).to(device)
+            runner.modules = {"actor": runner.actor}
+            runner.optimizers = {"actor": build_optimizers(
+                runner.actor, self.cfg.lr, capturable=True, hidden_weight_decay=self.cfg.hidden_weight_decay,
+                betas=(0.9, 0.95),
+            )}
+            runner.nonfinite = {"actor": torch.zeros((), device=device, dtype=torch.long)}
+            runner.policy_ema = PolicyEMA(runner.actor, self.cfg.pi_ema)
+            return runner
+
+        def update(runner, obs, scale):
+            return runner.optimize("actor", runner.actor(obs)[0].square().mean() * scale)
+
+        eager, captured = make_runner(), make_runner()
+        captured.actor.load_state_dict(eager.actor.state_dict())
+        captured.policy_ema.actor.load_state_dict(eager.actor.state_dict())
+        graph = CudaUpdateGraph(lambda obs, scale: update(captured, obs, scale), device)
+        obs = clean_obs(16).to(device)
+        rates = (self.cfg.lr,) * graph.warmup_steps + (0.0, 0.05, 0.01, 0.02)
+        for i, lr in enumerate(rates):
+            invalid = i == len(rates) - 2
+            scale = torch.tensor(float("nan") if invalid else 1.0, device=device)
+            previous = {name: value.clone() for name, value in captured.actor.state_dict().items()}
+            captured.update_learning_rates(lr)
+            eager.update_learning_rates(lr)
+            for optimizer in captured.optimizers["actor"].values():
+                self.assertAlmostEqual(optimizer.param_groups[0]["lr"].item(), lr)
+            torch.testing.assert_close(graph(obs, scale), update(eager, obs, scale), equal_nan=True)
+            torch.testing.assert_close(captured.actor.state_dict(), eager.actor.state_dict())
+            torch.testing.assert_close(captured.policy_ema.actor.state_dict(), eager.policy_ema.actor.state_dict())
+            if invalid or lr == 0:
+                torch.testing.assert_close(captured.actor.state_dict(), previous, rtol=0, atol=0)
+        self.assertIsNotNone(graph.graph)
+        self.assertEqual(captured.nonfinite["actor"].item(), 1)
+        self.assertEqual(captured.policy_ema.updates.item(), len(rates) - 1)
+        for name, optimizer in captured.optimizers["actor"].items():
+            expected = eager.optimizers["actor"][name]
+            torch.testing.assert_close(optimizer.state_dict(), expected.state_dict())
+            for state in optimizer.state.values():
+                self.assertEqual(state["step"].item(), len(rates) - 1)
 
     def test_replay_holdout_mask_failure_and_starts(self):
         replay = ReplayBuffer(7, 16, "cpu", 0.25)
@@ -602,15 +745,23 @@ class SuperSapgTest(unittest.TestCase):
             with self.subTest(network=network):
                 self.assert_checkpoint_roundtrip(replace(self.cfg, actor_network=network, actor_rnn_units=12))
 
-    def assert_checkpoint_roundtrip(self, cfg):
+    def test_legacy_checkpoints_keep_original_network_and_optimizer(self):
+        cfg = replace(self.cfg, actor_layer_norm=False, critic_layer_norm=False, hidden_weight_decay=0.0)
+        self.assert_checkpoint_roundtrip(cfg, legacy=True)
+
+    def assert_checkpoint_roundtrip(self, cfg, legacy=False):
         actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg)
         ema = PolicyEMA(actor, cfg.pi_ema)
         obs = clean_obs(16)
-        opt = torch.optim.Adam(actor.parameters())
+        opts = build_optimizers(actor, cfg.lr, capturable=False, hidden_weight_decay=cfg.hidden_weight_decay,
+                                betas=(0.9, 0.95))
+        self.assertEqual(set(opts), {"adam"} if legacy else {"adam", "adamw"})
         for _ in range(2):
-            opt.zero_grad()
+            for optimizer in opts.values():
+                optimizer.zero_grad()
             actor(obs)[0].sum().backward()
-            opt.step()
+            for optimizer in opts.values():
+                optimizer.step()
             ema.update(actor, torch.tensor(True))
         buffer = ReplayBuffer(8, 16, "cpu", 0.1)
         with torch.no_grad():
@@ -619,13 +770,15 @@ class SuperSapgTest(unittest.TestCase):
         buffer.add(valid=torch.ones(16, dtype=torch.bool), obs=obs)
         env = SimpleNamespace(get_env_state=lambda: {}, set_env_state=lambda state: None,
                               obs_buf=obs.clone(), control_steps=3)
+        episode_return, episode_length = torch.linspace(0, 1, 16), torch.arange(16, dtype=torch.float32)
+        completed_episodes = torch.tensor([2.0, 3.0, 1.0, 1.0, 1.5])
         runner = SimpleNamespace(
             cfg=cfg, actor=actor, policy_ema=ema, buffer=buffer, env=env, modules={"actor": actor},
-            optimizers={"actor": opt}, iteration=8, sim_steps=128, collect_credit=0.25, device=torch.device("cpu"),
-            nonfinite={"actor": torch.zeros((), dtype=torch.long)}, episode_return=torch.zeros(16),
-            episode_length=torch.zeros(16), obs=obs, done=torch.zeros(16, dtype=torch.bool),
+            optimizers={"actor": opts}, iteration=8, sim_steps=128, collect_credit=0.25, device=torch.device("cpu"),
+            nonfinite={"actor": torch.zeros((), dtype=torch.long)}, episode_return=episode_return.clone(),
+            episode_length=episode_length.clone(), obs=obs, done=torch.zeros(16, dtype=torch.bool),
             actor_state=actor_state,
-            completed_episodes=torch.tensor([2.0, 3.0, 1.0, 1.0]),
+            completed_episodes=completed_episodes.clone(),
             group_totals=torch.ones(2, cfg.sapg_num_groups), group_sample_steps=2,
         )
         original, average = actor(obs, actor_state), ema.actor(obs, actor_state)
@@ -635,7 +788,8 @@ class SuperSapgTest(unittest.TestCase):
             full_path = Path(directory) / "model_with_replay.pt"
             save_training(runner, path)
             save_training(runner, full_path, include_replay=True)
-            self.assertNotIn("replay", read_checkpoint(path))
+            saved = read_checkpoint(path)
+            self.assertNotIn("replay", saved)
             self.assertIn("replay", read_checkpoint(full_path))
             with torch.no_grad():
                 actor.leader.zero_()
@@ -645,10 +799,14 @@ class SuperSapgTest(unittest.TestCase):
             runner.group_totals.zero_()
             runner.group_sample_steps = 0
             runner.actor_state = actor.init_state(len(obs))
+            for optimizer in opts.values():
+                optimizer.state.clear()
             restore_training(runner, path)
+            for name, optimizer in opts.items():
+                torch.testing.assert_close(optimizer.state_dict(), saved["optimizers"]["actor"][name])
             self.assertEqual((runner.iteration, runner.buffer.ptr, runner.buffer.size, runner.sim_steps, runner.collect_credit),
                              (8, 0, 0, 128, 0.25))
-            torch.testing.assert_close(runner.completed_episodes, torch.tensor([2.0, 3.0, 1.0, 1.0]))
+            torch.testing.assert_close(runner.completed_episodes, completed_episodes)
             torch.testing.assert_close(runner.group_totals, torch.ones(2, cfg.sapg_num_groups))
             self.assertEqual(runner.group_sample_steps, 2)
             torch.testing.assert_close(runner.actor_state, actor_state)
@@ -660,18 +818,44 @@ class SuperSapgTest(unittest.TestCase):
             self.assertEqual((runner.buffer.ptr, runner.buffer.size), (1, 1))
             self.assertTrue(runner.buffer.data["valid"][0].all())
             torch.testing.assert_close(runner.buffer.data["obs"][0], obs)
-            if cfg.actor_network == "mlp":
-                legacy_path = path.with_name("model_v3.pt")
-                legacy = read_checkpoint(full_path)
-                legacy["version"] = 3
-                legacy["cfg"].pop("actor_network")
-                legacy["cfg"].pop("actor_rnn_units")
-                legacy["obs_history"], initialized = legacy.pop("actor_state")
-                legacy["history_reset"] = ~initialized
-                torch.save(legacy, legacy_path)
-                restore_training(runner, legacy_path)
-                torch.testing.assert_close(runner.actor_state, actor_state)
-                torch.testing.assert_close(load_actor(legacy_path, "cpu")(obs, actor_state), average)
+            if legacy:
+                for version in (3, 4):
+                    legacy_path = path.with_name(f"model_v{version}.pt")
+                    state = read_checkpoint(full_path)
+                    state["version"] = version
+                    state["completed_episodes"] = completed_episodes[:4]
+                    state["optimizers"]["actor"] = state["optimizers"]["actor"]["adam"]
+                    for name in ("actor_layer_norm", "critic_layer_norm", "hidden_weight_decay"):
+                        state["cfg"].pop(name)
+                    state["cfg"]["lr_decay_iters"] = 250000
+                    if version == 3:
+                        state["cfg"].pop("actor_network")
+                        state["cfg"].pop("actor_rnn_units")
+                        state["obs_history"], initialized = state.pop("actor_state")
+                        state["history_reset"] = ~initialized
+                    torch.save(state, legacy_path)
+                    restore_training(runner, legacy_path)
+                    torch.testing.assert_close(runner.completed_episodes, torch.zeros_like(completed_episodes))
+                    torch.testing.assert_close(runner.actor_state, actor_state)
+                    torch.testing.assert_close(load_actor(legacy_path, "cpu")(obs, actor_state), average)
+            else:
+                for missing in (False, True):
+                    legacy_path = path.with_name(f"old_v5_{missing}.pt")
+                    state = read_checkpoint(full_path)
+                    self.assertEqual(state["version"], 5)
+                    if missing:
+                        state.pop("completed_episodes")
+                    else:
+                        state["completed_episodes"] = completed_episodes[:4]
+                    torch.save(state, legacy_path)
+                    runner.completed_episodes.fill_(7)
+                    runner.episode_return.zero_()
+                    runner.episode_length.zero_()
+                    restore_training(runner, legacy_path)
+                    torch.testing.assert_close(runner.completed_episodes, torch.zeros_like(completed_episodes))
+                    torch.testing.assert_close(runner.episode_return, episode_return)
+                    torch.testing.assert_close(runner.episode_length, episode_length)
+                    torch.testing.assert_close(runner.group_totals, torch.ones(2, cfg.sapg_num_groups))
 
 
 if __name__ == "__main__":

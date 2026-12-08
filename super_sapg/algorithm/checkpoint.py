@@ -12,7 +12,7 @@ from ..tasks.state import ACTION_DIM
 from .config import SuperSapgCfg
 from .networks import AnchoredSapgActor
 
-CHECKPOINT_VERSION = 4
+CHECKPOINT_VERSION = 5
 
 
 def read_checkpoint(path):
@@ -23,6 +23,12 @@ def read_checkpoint(path):
         if "obs_history" in state:
             initialized = ~(state["done"] | state.pop("history_reset"))
             state["actor_state"] = state.pop("obs_history"), initialized
+        state["version"] = 4
+    if state["version"] == 4:
+        state["cfg"].update(actor_layer_norm=False, critic_layer_norm=False, hidden_weight_decay=0.0)
+        state["cfg"].pop("lr_decay_iters", None)
+        if "optimizers" in state:
+            state["optimizers"] = {key: {"adam": value} for key, value in state["optimizers"].items()}
         state["version"] = CHECKPOINT_VERSION
     if state["version"] != CHECKPOINT_VERSION:
         raise ValueError(f"Unsupported Super SAPG checkpoint version {state['version']}")
@@ -50,7 +56,10 @@ def save_training(runner, path, *, include_replay=False):
     state = {
         "version": CHECKPOINT_VERSION, "cfg": asdict(runner.cfg),
         "modules": {key: model.state_dict() for key, model in runner.modules.items()},
-        "optimizers": {key: optimizer.state_dict() for key, optimizer in runner.optimizers.items()},
+        "optimizers": {
+            key: {name: optimizer.state_dict() for name, optimizer in optimizers.items()}
+            for key, optimizers in runner.optimizers.items()
+        },
         "ema": runner.policy_ema.state_dict(),
         "iteration": runner.iteration, "sim_steps": runner.sim_steps, "collect_credit": runner.collect_credit,
         "nonfinite": runner.nonfinite, "episode_return": runner.episode_return, "episode_length": runner.episode_length,
@@ -70,31 +79,41 @@ def save_training(runner, path, *, include_replay=False):
     tmp.replace(path)
 
 
+def _restore_optimizer(optimizer, state):
+    # Keep the current schedule, decay and CUDA acceleration settings.
+    groups = optimizer.param_groups
+    optimizer.load_state_dict(state)
+    for options, restored in zip(groups, optimizer.param_groups):
+        for name in ("lr", "capturable", "fused", "weight_decay"):
+            restored[name] = options[name]
+        for parameter in restored["params"]:
+            if parameter in optimizer.state:
+                step_device = parameter.device if restored["fused"] or restored["capturable"] else "cpu"
+                steps = optimizer.state[parameter]
+                steps["step"] = steps["step"].to(step_device)
+
+
 def restore_training(runner, path):
     state = read_checkpoint(path)
     matching = ("num_envs", "seed", "failure_head", "holdout_fraction",
-                "actor_network", "actor_history_len", "actor_mlp_hidden")
+                "actor_network", "actor_history_len", "actor_mlp_hidden", "actor_layer_norm", "critic_layer_norm")
     if runner.cfg.actor_network == "lstm":
         matching += ("actor_rnn_units",)
     if "replay" in state:
         matching += ("buffer_steps",)
     for name in matching:
-        if state["cfg"][name] != getattr(runner.cfg, name):
-            raise ValueError(f"Training checkpoint requires matching {name}")
+        expected = state["cfg"][name]
+        if expected != getattr(runner.cfg, name):
+            raise ValueError(f"Training checkpoint requires matching {name} (checkpoint has {expected})")
+    for key, optimizers in runner.optimizers.items():
+        if optimizers.keys() != state["optimizers"][key].keys():
+            raise ValueError(f"Training checkpoint requires matching {key} optimizers "
+                             f"(checkpoint hidden_weight_decay={state['cfg']['hidden_weight_decay']})")
     for key, model in runner.modules.items():
         model.load_state_dict(state["modules"][key])
-    for key, optimizer in runner.optimizers.items():
-        # Restore moments and steps while using the requested CUDA acceleration mode.
-        groups = optimizer.param_groups
-        optimizer.load_state_dict(state["optimizers"][key])
-        for old, restored in zip(groups, optimizer.param_groups):
-            for option in ("lr", "capturable", "fused"):
-                restored[option] = old[option]
-            if restored["fused"] or restored["capturable"]:
-                for parameter in restored["params"]:
-                    if parameter in optimizer.state:
-                        step = optimizer.state[parameter]["step"]
-                        optimizer.state[parameter]["step"] = step.to(runner.device)
+    for key, optimizers in runner.optimizers.items():
+        for name, optimizer in optimizers.items():
+            _restore_optimizer(optimizer, state["optimizers"][key][name])
         runner.nonfinite[key].copy_(state["nonfinite"][key])
     runner.policy_ema.load_state_dict(state["ema"])
     runner.buffer.load_state_dict(state.get("replay", {"size": 0, "ptr": 0, "data": {}}))
@@ -107,12 +126,16 @@ def restore_training(runner, path):
     runner.actor_state = tuple(part.to(runner.device) for part in state["actor_state"])
     runner.episode_return.copy_(state["episode_return"])
     runner.episode_length.copy_(state["episode_length"])
-    for name in ("completed_episodes", "group_totals"):
-        accumulator = getattr(runner, name)
-        if name in state:
-            accumulator.copy_(state[name])
-        else:
-            accumulator.zero_()
+    completed_episodes = state.get("completed_episodes")
+    if completed_episodes is not None and completed_episodes.shape == runner.completed_episodes.shape:
+        runner.completed_episodes.copy_(completed_episodes)
+    else:
+        # Legacy episode totals include followers and cannot be converted to leader-only totals.
+        runner.completed_episodes.zero_()
+    if "group_totals" in state:
+        runner.group_totals.copy_(state["group_totals"])
+    else:
+        runner.group_totals.zero_()
     runner.group_sample_steps = state.get("group_sample_steps", 0)
     runner.iteration, runner.sim_steps = state["iteration"], state["sim_steps"]
     runner.collect_credit = state["collect_credit"]

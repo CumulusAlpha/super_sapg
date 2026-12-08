@@ -16,13 +16,13 @@ bash scripts/train_super_sapg.sh
 # eval
 
 ```bash
-uv run python -m super_sapg.scripts.eval checkpoint=/home/irobot/wxy/sapg/runs/super_sapg/mlp_2026-12-08_10-16-13
+uv run python -m super_sapg.scripts.eval checkpoint=/home/irobot/wxy/sapg/runs/super_sapg/mlp_2026-12-08_13-59-13/model_23000.pt
 ```
 
 # play (Viser)
 
 ```bash
 # Default (1 env, port 8080, EMA actor + World Model overlay)
-uv run python -m super_sapg.scripts.play checkpoint=/home/irobot/wxy/sapg/runs/super_sapg/mlp_2026-12-08_10-16-13/model_37000.pt
+uv run python -m super_sapg.scripts.play checkpoint=/home/irobot/wxy/sapg/runs/super_sapg/mlp_2026-12-08_13-59-13/model_39000.pt
 
 ```

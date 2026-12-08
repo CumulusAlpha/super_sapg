@@ -18,6 +18,7 @@ from .buffer import ReplayBuffer
 from .checkpoint import restore_training, save_training
 from .common import PolicyEMA, freeze_parameters
 from .networks import AnchoredSapgActor, Critic, FailureHead, WorldModel
+from .optimizers import build_optimizers
 from .sapg import SapgGroups
 
 
@@ -40,6 +41,17 @@ def lambda_returns(values, rewards, continues, truncated, gamma, lam):
     return torch.stack(targets[::-1])
 
 
+def rollout_tolerance(env):
+    """Match AllegroKuka's tolerance objective without importing IsaacGym tasks."""
+    tolerance = getattr(env, "success_tolerance", None)
+    initial = getattr(env, "initial_tolerance", None)
+    target = getattr(env, "target_tolerance", None)
+    if tolerance is None or initial is None or target is None:
+        return tolerance, 0.0, 1.0
+    progress = (initial - tolerance) / (initial - target) if initial > target else 1.0
+    return tolerance, min(1.0, max(0.0, progress)), 0.01 if tolerance > target else 1.0
+
+
 def format_training_log(iteration, max_iterations, elapsed, stats, *, estimated_end, peak_alloc_gib=None):
     hours, remainder = divmod(int(elapsed), 3600)
     minutes, seconds = divmod(remainder, 60)
@@ -60,6 +72,9 @@ def format_training_log(iteration, max_iterations, elapsed, stats, *, estimated_
         lines[-1] += f"  |  successes/episode={float(stats['successes']):.5g}"
         lines.append(f"  mean return={float(stats['ep_return']):.5g}"
                      f"  |  mean length={float(stats['ep_len']):.5g}")
+    rollout_metrics = [f"{key}={float(stats[key]):.5g}" for key in ("true_objective", "tolerance") if key in stats]
+    if rollout_metrics:
+        lines.append("  " + "  |  ".join(rollout_metrics))
 
     lines.extend([
         "Policy",
@@ -93,7 +108,7 @@ class WorldModelRunner:
         self.groups = SapgGroups(cfg, self.device)
         self.buffer = ReplayBuffer(cfg.buffer_steps, cfg.num_envs, self.device, cfg.holdout_fraction)
         self.actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg).to(self.device)
-        self.critic = Critic(OBS_DIM, cfg.amp).to(self.device)
+        self.critic = Critic(OBS_DIM, cfg.amp, layer_norm=cfg.critic_layer_norm).to(self.device)
         self.wm = WorldModel(cfg.wm_hidden, cfg.amp).to(self.device)
         self.fail_head = FailureHead().to(self.device)
         self.policy_ema = PolicyEMA(self.actor, cfg.pi_ema)
@@ -105,19 +120,16 @@ class WorldModelRunner:
             if name == "failure" and not cfg.failure_head:
                 continue
             capturable = self.capture_actor if name == "actor" else self.capture
-            lr = torch.tensor(cfg.lr, device=self.device) if capturable else cfg.lr
-            options = dict(lr=lr, fused=self.device.type == "cuda", capturable=capturable)
-            if name == "actor":
-                self.optimizers[name] = torch.optim.AdamW(model.parameters(), betas=(0.9, 0.95),
-                                                          weight_decay=0.0, **options)
-            else:
-                self.optimizers[name] = torch.optim.Adam(model.parameters(), **options)
+            betas = (0.9, 0.95) if name == "actor" else (0.9, 0.999)
+            self.optimizers[name] = build_optimizers(
+                model, cfg.lr, capturable=capturable, hidden_weight_decay=cfg.hidden_weight_decay, betas=betas,
+            )
         self.nonfinite = {key: torch.zeros((), device=self.device, dtype=torch.long) for key in self.optimizers}
         self.iteration = self.sim_steps = 0
         self.collect_credit = 0.0
         self.episode_return = torch.zeros(cfg.num_envs, device=self.device)
         self.episode_length = torch.zeros_like(self.episode_return)
-        self.completed_episodes = torch.zeros(4, device=self.device)
+        self.completed_episodes = torch.zeros(5, device=self.device)
         self.group_totals = torch.zeros(2, cfg.sapg_num_groups, device=self.device)
         self.group_sample_steps = 0
         # The first native step initializes reset state and delivers a real observation.
@@ -148,6 +160,7 @@ class WorldModelRunner:
     def collect(self, steps):
         stats = torch.zeros(3, device=self.device)
         stds = self.groups.exploration_stds(self.iteration)
+        leader_envs = self.groups.env_groups == self.groups.leader
         for _ in range(steps):
             x, memory = self.reader.state(), self.reader.memory()
             noisy_obs = self.mdp.noisy_observation(self.obs)
@@ -178,11 +191,15 @@ class WorldModelRunner:
             self.episode_length.add_(1)
             successes = self.env.successes.to(self.device)
             stats += torch.stack((reward.sum(), terminated.sum(), truncated.sum()))
+            leader_done = done & leader_envs
+            _, tolerance_progress, success_scale = rollout_tolerance(self.env)
+            true_objective = successes * success_scale + tolerance_progress
             self.completed_episodes.add_(torch.stack((
-                torch.where(done, self.episode_return, 0.0).sum(),
-                torch.where(done, self.episode_length, 0.0).sum(),
-                torch.where(done, successes, 0.0).sum(),
-                done.sum(),
+                torch.where(leader_done, self.episode_return, 0.0).sum(),
+                torch.where(leader_done, self.episode_length, 0.0).sum(),
+                torch.where(leader_done, successes, 0.0).sum(),
+                leader_done.sum(),
+                torch.where(leader_done, true_objective, 0.0).sum(),
             )))
             self.episode_return.masked_fill_(done, 0)
             self.episode_length.masked_fill_(done, 0)
@@ -193,11 +210,15 @@ class WorldModelRunner:
         return dict(reward=reward, drop=terminated, timeout=truncated)
 
     def collection_log_stats(self):
-        stats = {}
-        ep_return, ep_len, successes, done_count = self.completed_episodes.unbind()
+        tolerance, tolerance_progress, _ = rollout_tolerance(self.env)
+        stats = dict(tolerance_progress=tolerance_progress)
+        if tolerance is not None:
+            stats["tolerance"] = tolerance
+        ep_return, ep_len, successes, done_count, true_objective = self.completed_episodes.unbind()
         if done_count.item() > 0:
             stats.update(ep_return=ep_return / done_count, ep_len=ep_len / done_count,
-                         successes=successes / done_count, done_count=done_count.clone())
+                         successes=successes / done_count, done_count=done_count.clone(),
+                         true_objective=true_objective / done_count)
         stds = self.groups.exploration_stds(self.iteration)
         stats.update({f"sapg/std_group_{group}": value for group, value in enumerate(stds)})
         if self.group_sample_steps:
@@ -386,26 +407,39 @@ class WorldModelRunner:
         return {"critic_loss": loss.detach()}
 
     def optimize(self, name, loss):
-        optimizer = self.optimizers[name]
-        optimizer.zero_grad(set_to_none=True)
+        optimizers = self.optimizers[name].values()
+        for optimizer in optimizers:
+            optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        params = optimizer.param_groups[0]["params"]
+        params = list(self.modules[name].parameters())
         norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
         if name == "actor":
             torch.nn.utils.clip_grad_value_(params, 0.1)
         finite = torch.isfinite(norm) & torch.isfinite(loss)
         if self.device.type == "cuda":
-            optimizer.found_inf = (~finite).float()
-            try:
-                optimizer.step()
-            finally:
-                del optimizer.found_inf
+            found_inf = (~finite).float()
+            for optimizer in optimizers:
+                optimizer.found_inf = found_inf
+                try:
+                    optimizer.step()
+                finally:
+                    del optimizer.found_inf
         elif finite:
-            optimizer.step()
+            for optimizer in optimizers:
+                optimizer.step()
         self.nonfinite[name].add_(~finite)
         if name == "actor":
             self.policy_ema.update(self.actor, finite)
         return norm.detach()
+
+    def update_learning_rates(self, lr):
+        for optimizers in self.optimizers.values():
+            for optimizer in optimizers.values():
+                for group in optimizer.param_groups:
+                    if group["capturable"]:
+                        group["lr"].fill_(lr)
+                    else:
+                        group["lr"] = lr
 
     def train_iteration(self):
         cfg = self.cfg
@@ -420,12 +454,7 @@ class WorldModelRunner:
             timings.mark("collect")
         self.update_normalizers()
         lr = learning_rate(cfg, self.iteration)
-        for opt in self.optimizers.values():
-            params = opt.param_groups[0]
-            if params["capturable"]:
-                params["lr"].fill_(lr)
-            else:
-                params["lr"] = lr
+        self.update_learning_rates(lr)
         for _ in range(cfg.wm_batches):
             w = self.buffer.sample(cfg.wm_batch, cfg.wm_window, failure_frac=cfg.wm_failure_frac,
                                    failure_horizon=cfg.wm_failure_horizon)
@@ -443,8 +472,7 @@ class WorldModelRunner:
                     stats.update({f"holdout_{key}": value for key, value in self.world_model_update(w, True).items()})
             stats.update(self.groups.embedding_stats(self.actor))
             stats.update(self.collection_log_stats())
-            stats.update(lr=lr, sim_steps=self.sim_steps, nonfinite=sum(self.nonfinite.values()),
-                         tolerance=self.env.success_tolerance)
+            stats.update(lr=lr, sim_steps=self.sim_steps, nonfinite=sum(self.nonfinite.values()))
         return stats
 
     def learn(self):

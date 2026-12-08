@@ -21,8 +21,10 @@ actor_network: mlp
 actor_history_len: 16
 actor_rnn_units: 768
 actor_mlp_hidden: [768, 512, 256]
+actor_layer_norm: true
 
 # Critic and Return Estimation
+critic_layer_norm: true
 critic_epochs: 5
 critic_minibatches: 4
 gamma: 0.99
@@ -31,9 +33,12 @@ lam: 0.95
 # At gamma=0.99, a goal bonus of 10 every step would return 1000.
 v_max: 500.0
 
-# Learning Rate and Decay
+# Optimizers and Learning Rate
+# Use AdamW for intermediate Linear weights. Set to 0 to use Adam throughout.
+hidden_weight_decay: 0.01
 lr: 2e-4
-# Cosine decay spans max_iterations.
+# Both optimizers reach lr * lr_final_ratio on the last of max_iterations updates.
+# Set lr_final_ratio to 1.0 for a fixed learning rate.
 lr_final_ratio: 0.03
 
 # Failure Prediction
