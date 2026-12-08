@@ -2,6 +2,7 @@
 
 import math
 import shutil
+import time
 from functools import partial
 from pathlib import Path
 
@@ -32,6 +33,49 @@ def lambda_returns(values, rewards, continues, truncated, gamma, lam):
         ret = rewards[t] + gamma * continuation * mix
         targets.append(ret)
     return torch.stack(targets[::-1])
+
+
+def format_training_log(iteration, max_iterations, elapsed, stats, *, estimated_end, peak_alloc_gib=None):
+    hours, remainder = divmod(int(elapsed), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    end_time = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(estimated_end))
+    border = "=" * 72
+    lines = [
+        "",
+        border,
+        f"Iteration {iteration:,} / {max_iterations:,}"
+        f"  |  Time {hours:02d}:{minutes:02d}:{seconds:02d}"
+        f"  |  Steps {stats['sim_steps']:,}",
+        f"Estimated finish {end_time}",
+        "-" * 72,
+        "Rollout",
+        f"  episodes={int(stats.get('done_count', 0)):,}",
+    ]
+    if "done_count" in stats:
+        lines[-1] += f"  |  successes/episode={float(stats['successes']):.5g}"
+        lines.append(f"  mean return={float(stats['ep_return']):.5g}"
+                     f"  |  mean length={float(stats['ep_len']):.5g}")
+
+    lines.extend([
+        "Policy",
+        f"  imag_reward={float(stats['imag_reward']):.5g}"
+        f"  |  survival={float(stats['survival']):.5g}",
+        f"  actor_loss={float(stats['actor_loss']):.5g}"
+        f"  |  critic_loss={float(stats['critic_loss']):.5g}",
+        "World model",
+        f"  {'Metric':<20} {'Train':>16} {'Holdout':>16}",
+    ])
+    for key in ("wm_loss", "failure_loss"):
+        if key in stats:
+            holdout_key = f"holdout_{key}"
+            holdout = f"{float(stats[holdout_key]):.5g}" if holdout_key in stats else "--"
+            lines.append(f"  {key:<20} {float(stats[key]):>16.5g} {holdout:>16}")
+
+    numerics = f"  nonfinite={int(stats['nonfinite']):,}"
+    if peak_alloc_gib is not None:
+        numerics += f"  |  peak GPU={peak_alloc_gib:.3f} GiB"
+    lines.extend(["Numerics", numerics, border])
+    return "\n".join(lines)
 
 
 class WorldModelRunner:
@@ -400,7 +444,10 @@ class WorldModelRunner:
         return stats
 
     def learn(self):
-        for it in range(self.iteration, self.cfg.max_iterations):
+        started_at = time.perf_counter()
+        start_iteration = self.iteration
+        max_iterations = self.cfg.max_iterations
+        for it in range(start_iteration, max_iterations):
             stats = self.train_iteration()
             self.iteration = it + 1
             if "sim_steps" in stats:
@@ -410,16 +457,13 @@ class WorldModelRunner:
                     self.completed_episodes.zero_()
                 self.group_totals.zero_()
                 self.group_sample_steps = 0
-                fields = " ".join(f"{key}={float(stats[key]):.5g}" for key in
-                                  ("wm_loss", "imag_reward", "actor_loss", "critic_loss", "nonfinite"))
-                if "done_count" in stats:
-                    fields += " " + " ".join(f"{key}={float(stats[key]):.5g}" for key in
-                                             ("done_count", "ep_return", "ep_len", "successes"))
-                if "holdout_wm_loss" in stats:
-                    fields += f" holdout_wm_loss={float(stats['holdout_wm_loss']):.5g}"
-                if self.device.type == "cuda":
-                    fields += f" peak_alloc_gib={torch.cuda.max_memory_allocated(self.device) / (1024**3):.3f}"
-                print(f"iteration={it + 1} sim_steps={self.sim_steps} {fields}", flush=True)
+                peak_alloc_gib = (torch.cuda.max_memory_allocated(self.device) / (1024**3)
+                                  if self.device.type == "cuda" else None)
+                elapsed = time.perf_counter() - started_at
+                seconds_per_iteration = elapsed / (self.iteration - start_iteration)
+                estimated_end = time.time() + seconds_per_iteration * (max_iterations - self.iteration)
+                print(format_training_log(self.iteration, max_iterations, elapsed, stats,
+                                          estimated_end=estimated_end, peak_alloc_gib=peak_alloc_gib), flush=True)
             if self.iteration % self.cfg.save_interval == 0:
                 self.save(self.log_dir / f"model_{self.iteration}.pt")
         self.save(self.log_dir / "model_final.pt")
