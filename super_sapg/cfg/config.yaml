@@ -18,8 +18,10 @@ run_name: ""
 log_dir: runs/super_sapg
 
 eval:
-  num_envs: 100  # Evaluation launches its own environments; do not reuse the training count.
-  episodes: 256
+  # Match the rollout defaults in the original SAPG run_test.py.
+  num_envs: 6
+  episodes: 25
+
   max_steps: null  # Use the native player limit unless explicitly overridden.
   ema: true
   obs_noise: false

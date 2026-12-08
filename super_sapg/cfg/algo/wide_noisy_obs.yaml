@@ -1,5 +1,5 @@
 # Training and Data Collection
-max_iterations: 90000
+max_iterations: 50000
 buffer_steps: 1000
 utd: 1.25
 
