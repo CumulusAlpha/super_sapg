@@ -110,7 +110,7 @@ class WorldModelRunner:
         self.actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg).to(self.device)
         self.critic = Critic(OBS_DIM, cfg.amp, layer_norm=cfg.critic_layer_norm).to(self.device)
         self.wm = WorldModel(cfg.wm_hidden, cfg.amp).to(self.device)
-        self.fail_head = FailureHead().to(self.device)
+        self.fail_head = FailureHead(amp=cfg.amp).to(self.device)
         self.policy_ema = PolicyEMA(self.actor, cfg.pi_ema)
         self.modules = {"wm": self.wm, "actor": self.actor, "critic": self.critic, "failure": self.fail_head}
         self.capture = self.device.type == "cuda" and cfg.cuda_graph != "off"
@@ -138,10 +138,13 @@ class WorldModelRunner:
         self.done = done.to(self.device).bool()
         self.actor_state = self.actor.init_state(cfg.num_envs, self.device, self.obs.dtype)
         self._wm_forward = self.world_model_forward
-        self._rollout_step = self.checkpoint_imagination_step
+        self._fail_loss = self.failure_loss
+        self._critic_minibatch_loss = self.critic_minibatch_loss
+        self._rollout_step = self.imagination_step
         if cfg.compile and self.device.type == "cuda":
             self._wm_forward = torch.compile(self._wm_forward, dynamic=False)
-            # Trace checkpoint and its step together so AOTAutograd owns recomputation.
+            self._fail_loss = torch.compile(self._fail_loss, dynamic=False)
+            self._critic_minibatch_loss = torch.compile(self._critic_minibatch_loss, dynamic=False)
             self._rollout_step = torch.compile(self._rollout_step, dynamic=False, fullgraph=True)
         self._make_graphs()
         from torch.utils.tensorboard import SummaryWriter
@@ -251,20 +254,24 @@ class WorldModelRunner:
         loss = (torch.stack(errors, 1) * w["mask"]).sum() / w["mask"].shape[0]
         return loss, torch.stack(predictions, 1)
 
+    def failure_loss(self, w, prediction):
+        memory = unflatten_memory(w["memory"])
+        real = self.fail_head.features(w["x1"], memory, w["target"])
+        imagined = self.fail_head.features(prediction, memory, w["target"])
+        label = w["terminated"].float()
+        bce = F.binary_cross_entropy_with_logits
+        loss = (bce(self.fail_head(real), label, reduction="none")
+                + bce(self.fail_head(imagined), label, reduction="none"))
+        return (loss * w["mask"] * w["importance"]).sum() / (2 * w["mask"].sum().clamp_min(1))
+
     def world_model_update(self, w, holdout=False):
         loss, prediction = self._wm_forward(w)
         if not holdout:
             self.optimize("wm", loss)
         stats = {"wm_loss": loss.detach()}
         if self.cfg.failure_head:
-            memory = unflatten_memory(w["memory"])
-            real = self.fail_head.features(w["x1"], memory, w["target"])
-            imagined = self.fail_head.features(prediction, memory, w["target"])
-            label = w["terminated"].float()
-            bce = F.binary_cross_entropy_with_logits
-            loss = (bce(self.fail_head(real), label, reduction="none")
-                    + bce(self.fail_head(imagined), label, reduction="none"))
-            loss = (loss * w["mask"] * w["importance"]).sum() / (2 * w["mask"].sum().clamp_min(1))
+            fail_loss = getattr(self, "_fail_loss", self.failure_loss)
+            loss = fail_loss(w, prediction)
             if not holdout:
                 self.optimize("failure", loss)
             stats["failure_loss"] = loss.detach()
@@ -396,15 +403,26 @@ class WorldModelRunner:
             self.critic.value_norm.update(targets[:, None], valid)
             norm_targets = self.critic.value_norm(targets[:, None]).squeeze(-1)
         features = torch.where(active[..., None], inputs[:-1], 0.0).flatten(0, 1)
+        use_prenorm = hasattr(self.critic, "forward_normalized")
+        norm_features = self.critic.norm(features) if use_prenorm else features
         for _ in range(c.critic_epochs):
-            indices = torch.randperm(len(features), device=self.device).chunk(c.critic_minibatches)
+            indices = torch.randperm(len(norm_features), device=self.device).chunk(c.critic_minibatches)
             for ids in indices:
-                mask = valid[ids]
-                pred = self.critic.value_norm(self.critic(features[ids])[:, None]).squeeze(-1)
-                residual = torch.where(mask, pred - norm_targets[ids], 0.0)
-                loss = residual.square().sum() / mask.sum().clamp_min(1)
+                if use_prenorm:
+                    critic_loss_fn = getattr(self, "_critic_minibatch_loss", self.critic_minibatch_loss)
+                    loss = critic_loss_fn(norm_features[ids], norm_targets[ids], valid[ids])
+                else:
+                    mask = valid[ids]
+                    pred = self.critic.value_norm(self.critic(norm_features[ids])[:, None]).squeeze(-1)
+                    residual = torch.where(mask, pred - norm_targets[ids], 0.0)
+                    loss = residual.square().sum() / mask.sum().clamp_min(1)
                 self.optimize("critic", loss)
         return {"critic_loss": loss.detach()}
+
+    def critic_minibatch_loss(self, norm_features, norm_targets, mask):
+        pred = self.critic.value_norm(self.critic.forward_normalized(norm_features)[:, None]).squeeze(-1)
+        residual = torch.where(mask, pred - norm_targets, 0.0)
+        return residual.square().sum() / mask.sum().clamp_min(1)
 
     def optimize(self, name, loss):
         optimizers = self.optimizers[name].values()

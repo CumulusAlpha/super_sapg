@@ -39,8 +39,9 @@ class WorldModel(nn.Module):
 
 
 class FailureHead(nn.Module):
-    def __init__(self):
+    def __init__(self, amp=False):
         super().__init__()
+        self.amp = amp
         dim = STATE_DIM + ACTION_DIM + 4
         self.norm = RunningNorm(dim)
         self.net = mlp(dim, [256, 128], 1)
@@ -50,12 +51,16 @@ class FailureHead(nn.Module):
         return torch.cat((x, target, memory["scales"], memory["object_init_z"]), -1)
 
     def forward(self, features):
-        return self.net(self.norm(features)).squeeze(-1)
+        normed = self.norm(features)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and normed.is_cuda):
+            logits = self.net(normed)
+        return logits.float().squeeze(-1)
 
 
 class AnchoredSapgActor(nn.Module):
     def __init__(self, obs_dim, action_dim, cfg):
         super().__init__()
+        self.amp = getattr(cfg, "amp", False)
         self.norm = EmpiricalNorm(obs_dim)
         self.network = cfg.actor_network
         self.history_len = cfg.actor_history_len
@@ -105,11 +110,15 @@ class AnchoredSapgActor(nn.Module):
         embedding = self.leader.expand(len(obs), -1) if groups is None else self.group_embeddings()[groups]
         if self.network == "lstm":
             h, c = self.rnn(torch.cat((self.norm(obs), embedding), -1), state)
-            return self.net(self.rnn_norm(h)), (h, c)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and obs.is_cuda):
+                mean = self.net(self.rnn_norm(h))
+            return mean.float(), (h, c)
         history, initialized = state
         history = push_obs_history(history, obs, ~initialized)
         features = torch.cat((self.norm(history).flatten(1), embedding), -1)
-        return self.net(features), (history, torch.ones_like(initialized))
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and obs.is_cuda):
+            mean = self.net(features)
+        return mean.float(), (history, torch.ones_like(initialized))
 
     def forward(self, obs, state=None, done=None):
         mean, state = self.action_mean(obs, state=state, done=done)
@@ -145,8 +154,10 @@ class Critic(nn.Module):
         self.value_norm = RunningNorm(1)
         self.net = mlp(dim, [512, 512, 256, 128], 1, layer_norm=layer_norm)
 
-    def forward(self, features):
-        features = self.norm(features)
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and features.is_cuda):
-            raw = self.net(features).float().squeeze(-1)
+    def forward_normalized(self, normed_features):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and normed_features.is_cuda):
+            raw = self.net(normed_features).float().squeeze(-1)
         return raw * self.value_norm.std().squeeze(-1) + self.value_norm.mean.squeeze(-1)
+
+    def forward(self, features):
+        return self.forward_normalized(self.norm(features))
