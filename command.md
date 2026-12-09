@@ -23,6 +23,6 @@ uv run python -m super_sapg.scripts.eval checkpoint=/home/irobot/wxy/sapg/runs/s
 
 ```bash
 # Default (1 env, port 8080, EMA actor + World Model overlay)
-uv run python -m super_sapg.scripts.play checkpoint=/home/irobot/wxy/sapg/runs/super_sapg/mlp_2026-12-08_13-59-13/model_39000.pt
+uv run python -m super_sapg.scripts.play checkpoint=/home/irobot/wxy/sapg/runs/super_sapg/ablation_ln_only_50k_2026-12-09_10-46/model_final.pt
 
 ```

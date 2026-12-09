@@ -1348,6 +1348,7 @@ class ContinuousA2CBase(A2CBase):
             
             if self.expl_type.startswith('mixed_expl') and self.use_others_experience != 'none':
                 batch_dict = self.augment_batch_for_mixed_expl(orig_batch_dict, ps_extras)
+                
             else:
                 batch_dict = orig_batch_dict
             if self.expl_type.startswith('mixed_expl'):

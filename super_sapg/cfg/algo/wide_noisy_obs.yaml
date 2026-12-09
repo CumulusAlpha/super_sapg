@@ -1,7 +1,7 @@
 # Training and Data Collection
-max_iterations: 50000
+max_iterations: 300000
 buffer_steps: 1000
-utd: 1.25
+utd: 0.8
 
 # World Model
 wm_window: 8
@@ -34,12 +34,10 @@ lam: 0.95
 v_max: 500.0
 
 # Optimizers and Learning Rate
-# Use AdamW for intermediate Linear weights. Set to 0 to use Adam throughout.
-hidden_weight_decay: 0.01
 lr: 2e-4
-# Both optimizers reach lr * lr_final_ratio on the last of max_iterations updates.
+# Optimizers reach lr * lr_final_ratio on the last of max_iterations updates.
 # Set lr_final_ratio to 1.0 for a fixed learning rate.
-lr_final_ratio: 0.03
+lr_final_ratio: 1
 
 # Failure Prediction
 failure_head: true

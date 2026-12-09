@@ -25,13 +25,14 @@ def read_checkpoint(path):
             state["actor_state"] = state.pop("obs_history"), initialized
         state["version"] = 4
     if state["version"] == 4:
-        state["cfg"].update(actor_layer_norm=False, critic_layer_norm=False, hidden_weight_decay=0.0)
+        state["cfg"].update(actor_layer_norm=False, critic_layer_norm=False)
         state["cfg"].pop("lr_decay_iters", None)
         if "optimizers" in state:
             state["optimizers"] = {key: {"adam": value} for key, value in state["optimizers"].items()}
         state["version"] = CHECKPOINT_VERSION
     if state["version"] != CHECKPOINT_VERSION:
         raise ValueError(f"Unsupported Super SAPG checkpoint version {state['version']}")
+    state["cfg"].pop("hidden_weight_decay", None)
     return state
 
 
@@ -108,7 +109,7 @@ def restore_training(runner, path):
     for key, optimizers in runner.optimizers.items():
         if optimizers.keys() != state["optimizers"][key].keys():
             raise ValueError(f"Training checkpoint requires matching {key} optimizers "
-                             f"(checkpoint hidden_weight_decay={state['cfg']['hidden_weight_decay']})")
+                             f"(checkpoint has {sorted(state['optimizers'][key])})")
     for key, model in runner.modules.items():
         model.load_state_dict(state["modules"][key])
     for key, optimizers in runner.optimizers.items():

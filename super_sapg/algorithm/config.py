@@ -64,7 +64,6 @@ class SuperSapgCfg:
     save_replay: bool = False
     actor_layer_norm: bool = True
     critic_layer_norm: bool = True
-    hidden_weight_decay: float = 0.01
 
     @classmethod
     def from_hydra_cfg(cls, cfg: DictConfig) -> "SuperSapgCfg":

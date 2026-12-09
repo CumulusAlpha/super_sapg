@@ -67,7 +67,6 @@ class SuperSapgTest(unittest.TestCase):
         self.assertEqual((cfg.horizon, cfg.imagination_obs_noise, cfg.seed, cfg.wm_hidden), (20, False, 78, (128, 64)))
         self.assertEqual(cfg.cuda_graph, "wm-actor-critic")
         self.assertTrue(cfg.actor_layer_norm and cfg.critic_layer_norm)
-        self.assertEqual(cfg.hidden_weight_decay, 0.01)
         self.assertEqual((cfg.actor_network, cfg.actor_history_len, cfg.actor_rnn_units, cfg.actor_mlp_hidden),
                          ("mlp", 16, 768, (768, 512, 256)))
         self.assertEqual(SuperSapgCfg.from_hydra_cfg(config("algo.actor_network=lstm")).actor_network, "lstm")
@@ -88,8 +87,6 @@ class SuperSapgTest(unittest.TestCase):
             SuperSapgCfg.from_hydra_cfg(config("algo.actor_mlp_hidden=[0]"))
         with self.assertRaises(ValueError):
             SuperSapgCfg.from_hydra_cfg(config("algo.v_max=0"))
-        with self.assertRaisesRegex(ValueError, "hidden_weight_decay"):
-            replace(cfg, hidden_weight_decay=-0.01)
 
     def test_learning_rate_tracks_max_iterations(self):
         cfg = replace(self.cfg, max_iterations=11)
@@ -114,22 +111,15 @@ class SuperSapgTest(unittest.TestCase):
         self.assertFalse(any(isinstance(layer, nn.LayerNorm) for layer in legacy_actor.net))
         self.assertFalse(any(isinstance(layer, nn.LayerNorm) for layer in Critic(OBS_DIM, False, layer_norm=False).net))
 
-    def test_adamw_owns_only_intermediate_linear_weights(self):
+    def test_build_optimizers_uses_adam_for_all_parameters(self):
         for module in (self.actor, Critic(OBS_DIM, False), WorldModel([32, 24, 16], False), FailureHead()):
             with self.subTest(module=type(module).__name__):
                 betas = (0.9, 0.95) if module is self.actor else (0.9, 0.999)
-                opts = build_optimizers(module, self.cfg.lr, capturable=False,
-                                        hidden_weight_decay=self.cfg.hidden_weight_decay, betas=betas)
-                hidden = {layer.weight for layer in module.net if isinstance(layer, torch.nn.Linear)}
-                hidden.difference_update((module.net[0].weight, module.net[-1].weight))
-                self.assertEqual(set(opts), {"adam", "adamw"} if hidden else {"adam"})
+                opts = build_optimizers(module, self.cfg.lr, capturable=False, betas=betas)
+                self.assertEqual(set(opts), {"adam"})
                 adam = opts["adam"].param_groups[0]
-                self.assertEqual(set(adam["params"]), set(module.parameters()) - hidden)
+                self.assertEqual(set(adam["params"]), set(module.parameters()))
                 self.assertEqual((adam["betas"], adam["weight_decay"]), (betas, 0.0))
-                if hidden:
-                    adamw = opts["adamw"].param_groups[0]
-                    self.assertEqual(set(adamw["params"]), hidden)
-                    self.assertEqual((adamw["betas"], adamw["weight_decay"]), (betas, self.cfg.hidden_weight_decay))
 
     def test_anchored_offsets_and_leader_gradient(self):
         offsets = self.actor.follower_offsets.clone()
@@ -483,7 +473,7 @@ class SuperSapgTest(unittest.TestCase):
             torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_captured_adam_and_adamw_share_lr_schedule_and_skip_nonfinite_step(self):
+    def test_captured_adam_tracks_lr_schedule_and_skips_nonfinite_step(self):
         device = torch.device("cuda")
 
         def make_runner():
@@ -492,8 +482,7 @@ class SuperSapgTest(unittest.TestCase):
             runner.actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, self.cfg).to(device)
             runner.modules = {"actor": runner.actor}
             runner.optimizers = {"actor": build_optimizers(
-                runner.actor, self.cfg.lr, capturable=True, hidden_weight_decay=self.cfg.hidden_weight_decay,
-                betas=(0.9, 0.95),
+                runner.actor, self.cfg.lr, capturable=True, betas=(0.9, 0.95),
             )}
             runner.nonfinite = {"actor": torch.zeros((), device=device, dtype=torch.long)}
             runner.policy_ema = PolicyEMA(runner.actor, self.cfg.pi_ema)
@@ -746,16 +735,15 @@ class SuperSapgTest(unittest.TestCase):
                 self.assert_checkpoint_roundtrip(replace(self.cfg, actor_network=network, actor_rnn_units=12))
 
     def test_legacy_checkpoints_keep_original_network_and_optimizer(self):
-        cfg = replace(self.cfg, actor_layer_norm=False, critic_layer_norm=False, hidden_weight_decay=0.0)
+        cfg = replace(self.cfg, actor_layer_norm=False, critic_layer_norm=False)
         self.assert_checkpoint_roundtrip(cfg, legacy=True)
 
     def assert_checkpoint_roundtrip(self, cfg, legacy=False):
         actor = AnchoredSapgActor(OBS_DIM, ACTION_DIM, cfg)
         ema = PolicyEMA(actor, cfg.pi_ema)
         obs = clean_obs(16)
-        opts = build_optimizers(actor, cfg.lr, capturable=False, hidden_weight_decay=cfg.hidden_weight_decay,
-                                betas=(0.9, 0.95))
-        self.assertEqual(set(opts), {"adam"} if legacy else {"adam", "adamw"})
+        opts = build_optimizers(actor, cfg.lr, capturable=False, betas=(0.9, 0.95))
+        self.assertEqual(set(opts), {"adam"})
         for _ in range(2):
             for optimizer in opts.values():
                 optimizer.zero_grad()
@@ -825,7 +813,7 @@ class SuperSapgTest(unittest.TestCase):
                     state["version"] = version
                     state["completed_episodes"] = completed_episodes[:4]
                     state["optimizers"]["actor"] = state["optimizers"]["actor"]["adam"]
-                    for name in ("actor_layer_norm", "critic_layer_norm", "hidden_weight_decay"):
+                    for name in ("actor_layer_norm", "critic_layer_norm"):
                         state["cfg"].pop(name)
                     state["cfg"]["lr_decay_iters"] = 250000
                     if version == 3:
@@ -843,6 +831,7 @@ class SuperSapgTest(unittest.TestCase):
                     legacy_path = path.with_name(f"old_v5_{missing}.pt")
                     state = read_checkpoint(full_path)
                     self.assertEqual(state["version"], 5)
+                    state["cfg"]["hidden_weight_decay"] = 0.0
                     if missing:
                         state.pop("completed_episodes")
                     else:

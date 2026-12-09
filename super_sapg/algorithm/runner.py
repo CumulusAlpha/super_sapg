@@ -122,7 +122,7 @@ class WorldModelRunner:
             capturable = self.capture_actor if name == "actor" else self.capture
             betas = (0.9, 0.95) if name == "actor" else (0.9, 0.999)
             self.optimizers[name] = build_optimizers(
-                model, cfg.lr, capturable=capturable, hidden_weight_decay=cfg.hidden_weight_decay, betas=betas,
+                model, cfg.lr, capturable=capturable, betas=betas,
             )
         self.nonfinite = {key: torch.zeros((), device=self.device, dtype=torch.long) for key in self.optimizers}
         self.iteration = self.sim_steps = 0
